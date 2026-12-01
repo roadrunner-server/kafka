@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.1.2](https://github.com/roadrunner-server/kafka/compare/v6.1.1...v6.1.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **kafka:** replace invalid UTF-8 bytes in job context JSON ([#661](https://github.com/roadrunner-server/kafka/issues/661)) ([8168f35](https://github.com/roadrunner-server/kafka/commit/8168f35e12083afd48b2d722e7b8c0d8a7426087))
+
 ## 6.1.1 (2026-12-01)
 
 ### 🎯 Core
