@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.1.1](https://github.com/roadrunner-server/kafka/compare/v6.1.0...v6.1.1) (2026-12-01)
+
+
+### Miscellaneous Chores
+
+* **deps:** update dependencies, Go workspace toolchain, and CI to PHP 8.6 ([6fc688f](https://github.com/roadrunner-server/kafka/commit/6fc688fac7ae2ab2ffee8cf5f140b032bca531b3))
+
 ## [6.1.0](https://github.com/roadrunner-server/kafka/compare/v6.0.0...v6.1.0) (2026-10-14)
 
 
