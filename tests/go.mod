@@ -10,7 +10,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/roadrunner-server/api-go/v6 v6.1.0
 	github.com/roadrunner-server/config/v6 v6.0.0
-	github.com/roadrunner-server/endure/v2 v2.7.0
+	github.com/roadrunner-server/endure/v2 v2.7.2
 	github.com/roadrunner-server/goridge/v4 v4.0.0
 	github.com/roadrunner-server/informer/v6 v6.0.0
 	github.com/roadrunner-server/jobs/v6 v6.0.1
