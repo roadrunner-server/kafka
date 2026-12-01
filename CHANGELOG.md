@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.1.1 (2026-12-01)
+
+### 🎯 Core
+
+- ✨ **JSON v2**: Migrate JSON encoding and decoding to `encoding/json/v2`. See [PR #643](https://github.com/roadrunner-server/kafka/pull/643).
+- 📦 **Dependencies**: Update `github.com/aws/aws-sdk-go-v2/config` to `v1.33.24`, `github.com/roadrunner-server/endure/v2` to `v2.7.2`, `github.com/twmb/franz-go` to `v1.22.3`, `github.com/twmb/franz-go/pkg/kadm` to `v1.20.0` ([PR #646](https://github.com/roadrunner-server/kafka/pull/646)), `google.golang.org/genproto` to `v0.0.0-20261130183617-828f6ef09496`, test dependencies (`goridge/v4` to `v4.0.1`, `jobs/v6` to `v6.1.2`, `pool/v2` to `v2.0.1`, `rpc/v6` to `v6.0.1`, `config/v6` to `v6.0.1`, `logger/v6` to `v6.0.1`), and the Go toolchain in `go.mod`, `tests/go.mod`, and `go.work` to `go1.27.4`.
+
 ## [6.1.0](https://github.com/roadrunner-server/kafka/compare/v6.0.0...v6.1.0) (2026-10-14)
 
 
