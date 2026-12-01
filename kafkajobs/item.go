@@ -1,6 +1,7 @@
 package kafkajobs
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"maps"
 	"sync"
@@ -108,6 +109,8 @@ func (i *Item) Context() ([]byte, error) {
 			Partition: i.Options.Partition,
 			Offset:    i.Options.Offset,
 		},
+		// Kafka record keys and header values can contain invalid UTF-8 bytes.
+		jsontext.AllowInvalidUTF8(true),
 	)
 
 	if err != nil {
