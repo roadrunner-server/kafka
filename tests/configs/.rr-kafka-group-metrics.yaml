@@ -1,0 +1,44 @@
+version: '3'
+rpc:
+  listen: tcp://127.0.0.1:6005
+server:
+  command: "php php_test_files/jobs/jobs_ok.php"
+  relay: "pipes"
+logs:
+  level: debug
+  encoding: console
+  mode: development
+kafka:
+  brokers: ["127.0.0.1:9092"]
+jobs:
+  num_pollers: 4
+  pipeline_size: 100
+  timeout: 100
+  pool:
+    num_workers: 4
+    allocate_timeout: 60s
+    destroy_timeout: 60s
+  pipelines:
+    test-metrics:
+      driver: kafka
+      config:
+        priority: 1
+        auto_create_topics_enable: true
+        group_options:
+          group_id: group-metrics
+          instance_id: test-member-1
+          block_rebalance_on_poll: true
+          session_timeout: 45s
+          rebalance_timeout: 60s
+          heartbeat_interval: 3s
+          balancers: ["cooperative_sticky"]
+        producer_options:
+          partitioning_strategy: Manual
+          required_acks: LeaderAck
+          disable_idempotent: true
+        consumer_options:
+          topics: ["foo-metrics"]
+          max_poll_interval: 3s
+          consumer_offset:
+            type: AtStart
+  consume: ["test-metrics"]

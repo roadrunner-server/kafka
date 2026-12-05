@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +12,8 @@ import (
 
 	"tests/helpers"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/roadrunner-server/informer/v6"
 	"github.com/roadrunner-server/jobs/v6"
 	kafkaPlugin "github.com/roadrunner-server/kafka/v6"
@@ -23,9 +26,10 @@ import (
 )
 
 const (
-	initAddr   = "127.0.0.1:6001"
-	pqAddr     = "127.0.0.1:6002"
-	serialAddr = "127.0.0.1:6004"
+	initAddr    = "127.0.0.1:6001"
+	pqAddr      = "127.0.0.1:6002"
+	serialAddr  = "127.0.0.1:6004"
+	metricsAddr = "127.0.0.1:6005"
 )
 
 func jobsPlugins() []any {
@@ -415,4 +419,124 @@ func TestSerialPipeliningStop(t *testing.T) {
 	rr.RequireLogCount(t, "pipeline was stopped", 1)
 
 	stop()
+}
+
+// TestGroupOptionsMetricsAndPollHealth verifies consumer-group timing and
+// balancer options, live Prometheus metrics on an idle and active topic, and
+// the opt-in poll health check against a real Kafka broker.
+func TestGroupOptionsMetricsAndPollHealth(t *testing.T) {
+	const (
+		topic      = "foo-metrics"
+		pipeline   = "test-metrics"
+		partitions = 2
+	)
+
+	helpers.CleanupTopics(t, topic)
+	helpers.CreateTopic(t, topic, partitions)
+
+	kp := &kafkaPlugin.Plugin{}
+	plugins := []any{
+		&server.Plugin{},
+		&rpcPlugin.Plugin{},
+		&jobs.Plugin{},
+		&resetter.Plugin{},
+		&informer.Plugin{},
+		kp,
+	}
+
+	rr, _ := helpers.Start(t, "configs/.rr-kafka-group-metrics.yaml", plugins,
+		helpers.WithObservedLogger(),
+		helpers.WithTCPProbe(metricsAddr),
+	)
+
+	reg := prometheus.NewPedanticRegistry()
+	for _, c := range kp.MetricsCollector() {
+		require.NoError(t, reg.Register(c))
+	}
+
+	// Idle topic: partitions are assigned, poll timestamps advance, and status stays healthy.
+	require.Eventually(t, func() bool {
+		mfs, err := reg.Gather()
+		if err != nil {
+			return false
+		}
+		assigned, okA := gatherMetricValue(mfs, "rr_kafka_consumer_assigned_partitions", map[string]string{"pipeline": pipeline})
+		polls, okP := gatherMetricValue(mfs, "rr_kafka_consumer_polls_total", map[string]string{"pipeline": pipeline})
+		lastPoll, okL := gatherMetricValue(mfs, "rr_kafka_consumer_last_poll_timestamp_seconds", map[string]string{"pipeline": pipeline})
+		return okA && assigned == partitions && okP && polls >= 2 && okL && lastPoll > 0
+	}, 15*time.Second, 100*time.Millisecond)
+
+	st, err := kp.Status()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, st.Code)
+	rr.NeverLog(t, "retriable consumer error")
+
+	// Push one record per partition and verify per-partition offset and high watermark metrics.
+	for p := range int32(partitions) {
+		helpers.PushToPartition(metricsAddr, pipeline, topic, p, fmt.Sprintf("m:%d", p))(t)
+	}
+	rr.WaitLog(t, "job was processed successfully", partitions)
+
+	require.Eventually(t, func() bool {
+		mfs, err := reg.Gather()
+		if err != nil {
+			return false
+		}
+		for p := range partitions {
+			labels := map[string]string{"pipeline": pipeline, "topic": topic, "partition": fmt.Sprintf("%d", p)}
+			off, okO := gatherMetricValue(mfs, "rr_kafka_consumer_partition_offset", labels)
+			committed, okC := gatherMetricValue(mfs, "rr_kafka_consumer_partition_committed_offset", labels)
+			hwm, okH := gatherMetricValue(mfs, "rr_kafka_consumer_partition_high_watermark", labels)
+			if !okO || off != 0 || !okC || committed != 1 || !okH || hwm != 1 {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 100*time.Millisecond)
+
+	// Intentionally paused pipeline stays healthy past a poll cycle.
+	helpers.PausePipelines(metricsAddr, pipeline)(t)
+	rr.WaitLog(t, "pipeline was paused", 1)
+
+	st, err = kp.Status()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, st.Code)
+
+	// Destroying the pipeline unregisters its metrics cleanly.
+	helpers.DestroyPipelines(metricsAddr, pipeline)(t)
+	rr.WaitLog(t, "pipeline was stopped", 1)
+
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	require.Empty(t, mfs)
+}
+
+func gatherMetricValue(families []*dto.MetricFamily, name string, labels map[string]string) (float64, bool) {
+	for _, mf := range families {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if len(m.GetLabel()) != len(labels) {
+				continue
+			}
+			matched := true
+			for _, lp := range m.GetLabel() {
+				if labels[lp.GetName()] != lp.GetValue() {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			if m.Gauge != nil {
+				return m.GetGauge().GetValue(), true
+			}
+			if m.Counter != nil {
+				return m.GetCounter().GetValue(), true
+			}
+		}
+	}
+	return 0, false
 }

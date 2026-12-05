@@ -36,3 +36,82 @@ func TestPipelineProducerTimeouts(t *testing.T) {
 		})
 	}
 }
+
+func TestPipelineGroupOptions(t *testing.T) {
+	tests := []struct {
+		name      string
+		groupOpts string
+		wantErr   string
+	}{
+		{
+			name:      "duration strings and balancers",
+			groupOpts: `{"group_id":"g1","instance_id":"pod-0","session_timeout":"120s","rebalance_timeout":"90s","heartbeat_interval":"10s","balancers":["cooperative_sticky"]}`,
+			wantErr:   "unknown pipelining strategy: invalid",
+		},
+		{
+			name:      "nanosecond integers",
+			groupOpts: `{"group_id":"g1","session_timeout":120000000000,"rebalance_timeout":60000000000,"heartbeat_interval":5000000000}`,
+			wantErr:   "unknown pipelining strategy: invalid",
+		},
+		{
+			name:      "invalid balancer rejected",
+			groupOpts: `{"group_id":"g1","balancers":["bogus"]}`,
+			wantErr:   "unknown group balancer: bogus",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Plugin{Type: "yaml", ReadInCfg: []byte(`{"version":"3","kafka":{"brokers":["127.0.0.1:9092"]}}`)}
+			require.NoError(t, cfg.Init())
+			pipeline := jobs.Pipeline{
+				"name":             "group-opts",
+				"driver":           "kafka",
+				"group_options":    tc.groupOpts,
+				"consumer_options": `{"topics":["test"],"pipelining_strategy":"invalid"}`,
+			}
+
+			_, err := kafkajobs.FromPipeline(t.Context(), nil, pipeline, slog.Default(), cfg, nil)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestPipelineConsumerMaxPollInterval(t *testing.T) {
+	tests := []struct {
+		name         string
+		consumerOpts string
+		wantErr      string
+	}{
+		{
+			name:         "duration string",
+			consumerOpts: `{"topics":["test"],"max_poll_interval":"30s","pipelining_strategy":"invalid"}`,
+			wantErr:      "unknown pipelining strategy: invalid",
+		},
+		{
+			name:         "nanosecond integer",
+			consumerOpts: `{"topics":["test"],"max_poll_interval":30000000000,"pipelining_strategy":"invalid"}`,
+			wantErr:      "unknown pipelining strategy: invalid",
+		},
+		{
+			name:         "negative rejected",
+			consumerOpts: `{"topics":["test"],"max_poll_interval":"-5s"}`,
+			wantErr:      "max_poll_interval must not be negative",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Plugin{Type: "yaml", ReadInCfg: []byte(`{"version":"3","kafka":{"brokers":["127.0.0.1:9092"]}}`)}
+			require.NoError(t, cfg.Init())
+			pipeline := jobs.Pipeline{
+				"name":             "poll-health",
+				"driver":           "kafka",
+				"consumer_options": tc.consumerOpts,
+			}
+
+			_, err := kafkajobs.FromPipeline(t.Context(), nil, pipeline, slog.Default(), cfg, nil)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
