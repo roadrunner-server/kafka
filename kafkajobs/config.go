@@ -440,6 +440,10 @@ func (c *config) groupOpts() ([]kgo.Opt, error) {
 		return nil, errors.Errorf("heartbeat_interval (%s) must not exceed session_timeout (%s)", effectiveHeartbeat, effectiveSession)
 	}
 
+	if g.Balancers != nil && len(g.Balancers) == 0 {
+		return nil, errors.Str("balancers must not be empty")
+	}
+
 	if len(g.Balancers) > 0 {
 		balancers := make([]kgo.GroupBalancer, 0, len(g.Balancers))
 		for _, b := range g.Balancers {

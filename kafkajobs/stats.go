@@ -273,6 +273,9 @@ func (d *Driver) stallError(now time.Time) error {
 	}
 
 	if d.listeners.Load() == 0 {
+		if d.paused.Load() || d.stopped.Load() == 1 {
+			return nil
+		}
 		return errors.Errorf("kafka pipeline %q listener is not running", pipeName)
 	}
 

@@ -333,20 +333,22 @@ func (d *Driver) Pause(ctx context.Context, p string) error {
 		return errors.Errorf("no such pipeline: %s", pipe.Name())
 	}
 
-	l := d.listeners.Load()
-	// no active listeners
-	if l == 0 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.listeners.Load() == 0 {
 		return errors.Str("no active listeners, nothing to pause")
 	}
 
-	d.mu.Lock()
 	d.paused.Store(true)
 	if d.cfg.ConsumerOpts != nil {
-		d.kafkaClient.PauseFetchTopics(d.cfg.ConsumerOpts.Topics...)
+		if len(d.cfg.ConsumerOpts.Topics) > 0 {
+			d.kafkaClient.PauseFetchTopics(d.cfg.ConsumerOpts.Topics...)
+		} else if parts := configuredPartitions(d.cfg.ConsumerOpts.ConsumePartitions); len(parts) > 0 {
+			d.kafkaClient.PauseFetchPartitions(parts)
+		}
 	}
-	// remove active listener
-	d.listeners.Add(^uint32(0))
-	d.mu.Unlock()
+	d.listeners.Store(0)
 
 	d.log.Debug("pipeline was paused", "driver", pipe.Driver(), "pipeline", pipe.Name(), "start", start, "elapsed", time.Since(start).Milliseconds())
 
@@ -364,19 +366,22 @@ func (d *Driver) Resume(ctx context.Context, p string) error {
 		return errors.Errorf("no such pipeline: %s", pipe.Name())
 	}
 
-	l := d.listeners.Load()
-	// no active listeners
-	if l == 1 {
+	d.mu.Lock()
+	if d.listeners.Load() == 1 {
+		d.mu.Unlock()
 		return errors.Str("kafka listener is already in the active state")
 	}
 
-	d.mu.Lock()
 	d.stats.markActive(time.Now())
 	d.listeners.Store(1)
 	d.paused.Store(false)
 	d.started.Store(true)
 	if d.cfg.ConsumerOpts != nil {
-		d.kafkaClient.ResumeFetchTopics(d.cfg.ConsumerOpts.Topics...)
+		if len(d.cfg.ConsumerOpts.Topics) > 0 {
+			d.kafkaClient.ResumeFetchTopics(d.cfg.ConsumerOpts.Topics...)
+		} else if parts := configuredPartitions(d.cfg.ConsumerOpts.ConsumePartitions); len(parts) > 0 {
+			d.kafkaClient.ResumeFetchPartitions(parts)
+		}
 	}
 	d.mu.Unlock()
 
@@ -538,6 +543,23 @@ func strToBytes(data string) []byte {
 	}
 
 	return unsafe.Slice(unsafe.StringData(data), len(data))
+}
+
+func configuredPartitions(consumePartitions map[string]map[int32]*Offset) map[string][]int32 {
+	if len(consumePartitions) == 0 {
+		return nil
+	}
+
+	out := make(map[string][]int32, len(consumePartitions))
+	for topic, offsets := range consumePartitions {
+		parts := make([]int32, 0, len(offsets))
+		for p := range offsets {
+			parts = append(parts, p)
+		}
+		out[topic] = parts
+	}
+
+	return out
 }
 
 // unmarshalOptions decodes runtime pipeline option JSON and accepts Go duration

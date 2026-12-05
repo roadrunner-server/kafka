@@ -164,6 +164,11 @@ func TestGroupOptions(t *testing.T) {
 			group:   &GroupOptions{GroupID: "g1", Balancers: []GroupBalancer{"cooperative-sticky"}},
 			wantErr: "unknown group balancer: cooperative-sticky",
 		},
+		{
+			name:    "explicit empty balancers slice is rejected",
+			group:   &GroupOptions{GroupID: "g1", Balancers: []GroupBalancer{}},
+			wantErr: "balancers must not be empty",
+		},
 	}
 
 	for _, tc := range tests {
