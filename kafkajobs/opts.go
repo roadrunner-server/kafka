@@ -97,10 +97,24 @@ type Ping struct {
 	Timeout time.Duration `mapstructure:"timeout" json:"timeout"`
 }
 
+// GroupBalancer selects a consumer group partition assignment strategy.
+type GroupBalancer string
+
+const (
+	BalancerRange             GroupBalancer = "range"
+	BalancerRoundRobin        GroupBalancer = "roundrobin"
+	BalancerSticky            GroupBalancer = "sticky"
+	BalancerCooperativeSticky GroupBalancer = "cooperative_sticky"
+)
+
 type GroupOptions struct {
-	GroupID              string `mapstructure:"group_id" json:"group_id"`
-	InstanceID           string `mapstructure:"instance_id" json:"instance_id"`
-	BlockRebalanceOnPoll bool   `mapstructure:"block_rebalance_on_poll" json:"block_rebalance_on_poll"`
+	GroupID              string          `mapstructure:"group_id" json:"group_id"`
+	InstanceID           string          `mapstructure:"instance_id" json:"instance_id"`
+	BlockRebalanceOnPoll bool            `mapstructure:"block_rebalance_on_poll" json:"block_rebalance_on_poll"`
+	SessionTimeout       time.Duration   `mapstructure:"session_timeout" json:"session_timeout"`
+	RebalanceTimeout     time.Duration   `mapstructure:"rebalance_timeout" json:"rebalance_timeout"`
+	HeartbeatInterval    time.Duration   `mapstructure:"heartbeat_interval" json:"heartbeat_interval"`
+	Balancers            []GroupBalancer `mapstructure:"balancers" json:"balancers"`
 }
 
 type ProducerOpts struct {
@@ -130,6 +144,7 @@ type ConsumerOpts struct {
 	MaxFetchMessageSize int32                        `mapstructure:"max_fetch_message_size" json:"max_fetch_message_size"`
 	MinFetchMessageSize int32                        `mapstructure:"min_fetch_message_size" json:"min_fetch_message_size"`
 	PipeliningStrategy  PipeliningStrategy           `mapstructure:"pipelining_strategy" json:"pipelining_strategy"`
+	MaxPollInterval     time.Duration                `mapstructure:"max_poll_interval" json:"max_poll_interval"`
 	ConsumePartitions   map[string]map[int32]*Offset `mapstructure:"consume_partitions" json:"consume_partitions"`
 	ConsumerOffset      *Offset                      `mapstructure:"consumer_offset" json:"consumer_offset"`
 }

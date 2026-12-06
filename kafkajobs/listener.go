@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/roadrunner-server/api-plugins/v6/jobs"
 	"github.com/roadrunner-server/events"
@@ -27,16 +28,22 @@ func (d *Driver) listen() error {
 	d.mu.Unlock()
 
 	serial := d.cfg.ConsumerOpts != nil && d.cfg.ConsumerOpts.PipeliningStrategy == SerialPipelining
+	groupManaged := d.cfg.GroupOpts != nil
+	pollTimeout := d.pollInterval()
 
 	defer func() {
-		if d.cfg.GroupOpts != nil {
+		if groupManaged {
 			d.kafkaClient.AllowRebalance()
 		}
 		d.log.Debug("kafka listener stopped")
 	}()
 
 	for {
-		fetches := d.kafkaClient.PollRecords(ctx, 100)
+		pollCtx, cancel := context.WithTimeout(ctx, pollTimeout)
+		fetches := d.kafkaClient.PollRecords(pollCtx, 100)
+		pollTimedOut := errors.Is(pollCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		cancel()
+
 		if fetches.IsClientClosed() {
 			// recreate pipeline on fail
 			d.eventBus.Send(events.NewEvent(events.EventJOBSDriverCommand, (*d.pipeline.Load()).Name(), restartStr))
@@ -73,23 +80,32 @@ func (d *Driver) listen() error {
 		//     A corresponding helper function IsClientClosed can be used to detect
 		//     this error.
 
-		var edl *kgo.ErrDataLoss
-		var regErr *kerr.Error
-
 		errs := fetches.Errors()
 		for i := range errs {
-			switch {
-			case errors.As(errs[i].Err, &edl):
+			if errs[i].Topic == "" && errs[i].Partition == -1 && errors.Is(errs[i].Err, context.DeadlineExceeded) {
+				if pollTimedOut {
+					continue
+				}
+				if ctx.Err() != nil {
+					d.log.Info("consumer context canceled, stopping the listener",
+						"error", ctx.Err(),
+						"topic", errs[i].Topic,
+						"partition", errs[i].Partition)
+					return nil
+				}
+			}
+
+			if edl, ok := errors.AsType[*kgo.ErrDataLoss](errs[i].Err); ok {
 				d.log.Warn("restarting consumer",
 					"topic", errs[i].Topic,
 					"partition", errs[i].Partition,
-					"error", errs[i].Err)
+					"error", edl)
 				continue
+			}
 
-			case errors.As(errs[i].Err, &regErr):
+			if regErr, ok := errors.AsType[*kerr.Error](errs[i].Err); ok {
 				// https://kafka.apache.org/protocol.html#protocol_error_codes
-				switch regErr.Retriable {
-				case true:
+				if regErr.Retriable {
 					d.log.Warn("retrievable consumer error, restarting consumer",
 						"topic", errs[i].Topic,
 						"partition", errs[i].Partition,
@@ -106,36 +122,40 @@ func (d *Driver) listen() error {
 						d.mu.Unlock()
 					}
 					continue
-				case false:
-					d.log.Error("non-recoverable consumer error",
-						"topic", errs[i].Topic,
-						"partition", errs[i].Partition,
-						"code", regErr.Code,
-						"description", regErr.Description,
-						"message", regErr.Message)
-
-					// error is unrecoverable, recreate a pipeline
-					d.eventBus.Send(events.NewEvent(events.EventJOBSDriverCommand, (*d.pipeline.Load()).Name(), restartStr))
-
-					// remove all listeners
-					d.listeners.Store(0)
-
-					return errs[i].Err
 				}
 
-			case errors.Is(errs[i].Err, context.Canceled):
+				d.log.Error("non-recoverable consumer error",
+					"topic", errs[i].Topic,
+					"partition", errs[i].Partition,
+					"code", regErr.Code,
+					"description", regErr.Description,
+					"message", regErr.Message)
+
+				// error is unrecoverable, recreate a pipeline
+				d.eventBus.Send(events.NewEvent(events.EventJOBSDriverCommand, (*d.pipeline.Load()).Name(), restartStr))
+
+				// remove all listeners
+				d.listeners.Store(0)
+
+				return errs[i].Err
+			}
+
+			if errors.Is(errs[i].Err, context.Canceled) {
 				d.log.Info("consumer context canceled, stopping the listener",
 					"error", errs[i].Err,
 					"topic", errs[i].Topic,
 					"partition", errs[i].Partition)
 				return nil
-
-			default:
-				d.log.Warn("retriable consumer error",
-					"error", errs[i].Err,
-					"topic", errs[i].Topic,
-					"partition", errs[i].Partition)
 			}
+
+			d.log.Warn("retriable consumer error",
+				"error", errs[i].Err,
+				"topic", errs[i].Topic,
+				"partition", errs[i].Partition)
+		}
+
+		if !d.paused.Load() {
+			d.stats.recordPoll(fetches, groupManaged, time.Now())
 		}
 
 		if serial {
@@ -146,8 +166,12 @@ func (d *Driver) listen() error {
 			})
 		}
 
-		if d.cfg.GroupOpts != nil {
+		if groupManaged {
 			d.kafkaClient.AllowRebalance()
+		}
+
+		if !fetches.Empty() && !d.paused.Load() {
+			d.stats.recordPollProgress(time.Now())
 		}
 	}
 }

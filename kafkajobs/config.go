@@ -1,6 +1,7 @@
 package kafkajobs
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,8 +20,13 @@ import (
 	"github.com/twmb/franz-go/pkg/sasl/scram"
 )
 
-const defaultPingTimeout = time.Second * 10
-const defaultTLSTimeout = time.Second * 10
+const (
+	defaultPingTimeout       = time.Second * 10
+	defaultTLSTimeout        = time.Second * 10
+	defaultSessionTimeout    = time.Second * 45
+	defaultHeartbeatInterval = time.Second * 3
+	minGroupTimeout          = time.Millisecond * 100
+)
 
 func (c *config) InitDefault(l *slog.Logger) ([]kgo.Opt, error) {
 	const op = errors.Op("config.InitDefault")
@@ -151,21 +157,12 @@ func (c *config) InitDefault(l *slog.Logger) ([]kgo.Opt, error) {
 	}
 
 	if c.GroupOpts != nil {
-		if c.GroupOpts.GroupID == "" {
-			return nil, errors.Str("no group ID defined for group options")
+		groupOpts, err := c.groupOpts()
+		if err != nil {
+			return nil, err
 		}
 
-		if c.GroupOpts.InstanceID != "" {
-			opts = append(opts, kgo.InstanceID(c.GroupOpts.InstanceID))
-		}
-
-		opts = append(opts, kgo.ConsumerGroup(c.GroupOpts.GroupID))
-
-		if c.GroupOpts.BlockRebalanceOnPoll {
-			opts = append(opts, kgo.BlockRebalanceOnPoll())
-		}
-
-		opts = append(opts, kgo.AutoCommitMarks())
+		opts = append(opts, groupOpts...)
 	}
 
 	if c.ProducerOpts != nil {
@@ -315,6 +312,10 @@ func (c *config) InitDefault(l *slog.Logger) ([]kgo.Opt, error) {
 		default:
 			return nil, errors.Errorf("unknown pipelining strategy: %s", c.ConsumerOpts.PipeliningStrategy)
 		}
+
+		if c.ConsumerOpts.MaxPollInterval < 0 {
+			return nil, errors.Str("max_poll_interval must not be negative")
+		}
 	}
 
 	if c.Ping == nil {
@@ -386,4 +387,83 @@ func (c *config) enableTLS() bool {
 		return (c.TLS.Key != "" && c.TLS.Cert != "") || c.TLS.RootCA != ""
 	}
 	return false
+}
+
+func (c *config) groupOpts() ([]kgo.Opt, error) {
+	g := c.GroupOpts
+	if g.GroupID == "" {
+		return nil, errors.Str("no group ID defined for group options")
+	}
+
+	opts := make([]kgo.Opt, 0, 7)
+
+	if g.InstanceID != "" {
+		opts = append(opts, kgo.InstanceID(g.InstanceID))
+	}
+
+	opts = append(opts, kgo.ConsumerGroup(g.GroupID))
+
+	if g.BlockRebalanceOnPoll {
+		opts = append(opts, kgo.BlockRebalanceOnPoll())
+	}
+
+	if g.SessionTimeout < 0 {
+		return nil, errors.Str("session_timeout must be positive")
+	}
+	if g.SessionTimeout > 0 {
+		if g.SessionTimeout < minGroupTimeout {
+			return nil, errors.Errorf("session_timeout must be at least %s", minGroupTimeout)
+		}
+		opts = append(opts, kgo.SessionTimeout(g.SessionTimeout))
+	}
+
+	if g.RebalanceTimeout < 0 {
+		return nil, errors.Str("rebalance_timeout must be positive")
+	}
+	if g.RebalanceTimeout > 0 {
+		if g.RebalanceTimeout < minGroupTimeout {
+			return nil, errors.Errorf("rebalance_timeout must be at least %s", minGroupTimeout)
+		}
+		opts = append(opts, kgo.RebalanceTimeout(g.RebalanceTimeout))
+	}
+
+	if g.HeartbeatInterval < 0 {
+		return nil, errors.Str("heartbeat_interval must be positive")
+	}
+	if g.HeartbeatInterval > 0 {
+		opts = append(opts, kgo.HeartbeatInterval(g.HeartbeatInterval))
+	}
+
+	effectiveSession := cmp.Or(g.SessionTimeout, defaultSessionTimeout)
+	effectiveHeartbeat := cmp.Or(g.HeartbeatInterval, defaultHeartbeatInterval)
+	if effectiveHeartbeat > effectiveSession {
+		return nil, errors.Errorf("heartbeat_interval (%s) must not exceed session_timeout (%s)", effectiveHeartbeat, effectiveSession)
+	}
+
+	if g.Balancers != nil && len(g.Balancers) == 0 {
+		return nil, errors.Str("balancers must not be empty")
+	}
+
+	if len(g.Balancers) > 0 {
+		balancers := make([]kgo.GroupBalancer, 0, len(g.Balancers))
+		for _, b := range g.Balancers {
+			switch b {
+			case BalancerRange:
+				balancers = append(balancers, kgo.RangeBalancer())
+			case BalancerRoundRobin:
+				balancers = append(balancers, kgo.RoundRobinBalancer())
+			case BalancerSticky:
+				balancers = append(balancers, kgo.StickyBalancer())
+			case BalancerCooperativeSticky:
+				balancers = append(balancers, kgo.CooperativeStickyBalancer())
+			default:
+				return nil, errors.Errorf("unknown group balancer: %s", b)
+			}
+		}
+		opts = append(opts, kgo.Balancers(balancers...))
+	}
+
+	opts = append(opts, kgo.AutoCommitMarks())
+
+	return opts, nil
 }

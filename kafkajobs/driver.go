@@ -3,9 +3,10 @@ package kafkajobs
 import (
 	"context"
 	"encoding/binary"
-	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,9 +47,12 @@ type Driver struct {
 	kafkaClient    *kgo.Client
 	kafkaCancelCtx context.CancelFunc
 	recordsCh      chan *kgo.Record
+	stats          *consumerStats
 
 	listeners atomic.Uint32
 	stopped   atomic.Uint64
+	started   atomic.Bool
+	paused    atomic.Bool
 
 	once sync.Once
 }
@@ -111,9 +115,11 @@ func FromConfig(_ context.Context, tracer *sdktrace.TracerProvider, configKey st
 		eventBus: eventBus,
 
 		recordsCh: make(chan *kgo.Record, 100),
+		stats:     newConsumerStats(&conf),
 		cfg:       &conf,
 	}
 
+	opts = append(opts, jb.groupHooks()...)
 	jb.kafkaClient, err = kgo.NewClient(opts...)
 	if err != nil {
 		return nil, errors.E(op, err)
@@ -157,7 +163,7 @@ func FromPipeline(_ context.Context, tracer *sdktrace.TracerProvider, pipeline j
 	var pOpt *ProducerOpts
 	producerOpts := pipeline.String(producerOptionsKey, "")
 	if producerOpts != "" {
-		err = json.Unmarshal([]byte(producerOpts), &pOpt, jsonv1.FormatDurationAsNano(true))
+		err = unmarshalOptions(producerOpts, &pOpt)
 		if err != nil {
 			return nil, errors.E(op, err)
 		}
@@ -168,7 +174,7 @@ func FromPipeline(_ context.Context, tracer *sdktrace.TracerProvider, pipeline j
 	var cOpt *ConsumerOpts
 	consumerOpts := pipeline.String(consumerOptionsKey, "")
 	if consumerOpts != "" {
-		err = json.Unmarshal([]byte(consumerOpts), &cOpt)
+		err = unmarshalOptions(consumerOpts, &cOpt)
 		if err != nil {
 			return nil, errors.E(op, err)
 		}
@@ -179,7 +185,7 @@ func FromPipeline(_ context.Context, tracer *sdktrace.TracerProvider, pipeline j
 	var gOpt *GroupOptions
 	groupsOpts := pipeline.String(groupOptionsKey, "")
 	if groupsOpts != "" {
-		err = json.Unmarshal([]byte(groupsOpts), &gOpt)
+		err = unmarshalOptions(groupsOpts, &gOpt)
 		if err != nil {
 			return nil, errors.E(op, err)
 		}
@@ -190,7 +196,7 @@ func FromPipeline(_ context.Context, tracer *sdktrace.TracerProvider, pipeline j
 	var sOpt *SASL
 	saslOpts := pipeline.String(saslOptionsKey, "")
 	if saslOpts != "" {
-		err = json.Unmarshal([]byte(saslOpts), &sOpt)
+		err = unmarshalOptions(saslOpts, &sOpt)
 		if err != nil {
 			return nil, errors.E(op, err)
 		}
@@ -218,9 +224,11 @@ func FromPipeline(_ context.Context, tracer *sdktrace.TracerProvider, pipeline j
 		eventBus: eventBus,
 
 		recordsCh: make(chan *kgo.Record, 100),
+		stats:     newConsumerStats(&conf),
 		cfg:       &conf,
 	}
 
+	opts = append(opts, jb.groupHooks()...)
 	jb.kafkaClient, err = kgo.NewClient(opts...)
 	if err != nil {
 		return nil, errors.E(op, err)
@@ -253,6 +261,11 @@ func (d *Driver) Run(ctx context.Context, p jobs.Pipeline) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	d.stats.markActive(time.Now())
+	d.listeners.Store(1)
+	d.paused.Store(false)
+	d.started.Store(true)
+
 	d.once.Do(func() {
 		go func() {
 			err := d.listen()
@@ -262,7 +275,6 @@ func (d *Driver) Run(ctx context.Context, p jobs.Pipeline) error {
 		}()
 	})
 
-	d.listeners.Store(1)
 	d.log.Debug("pipeline was started", "driver", pipe.Driver(), "pipeline", pipe.Name(), "start", start, "elapsed", time.Since(start).Milliseconds())
 	return nil
 }
@@ -293,12 +305,20 @@ func (d *Driver) State(ctx context.Context) (*jobs.State, error) {
 	_, span := trace.SpanFromContext(ctx).TracerProvider().Tracer(tracerName).Start(ctx, "kafka_state")
 	defer span.End()
 
+	ready := d.listeners.Load() > 0
+	var errMsg string
+	if err := d.stallError(time.Now()); err != nil {
+		ready = false
+		errMsg = err.Error()
+	}
+
 	return &jobs.State{
-		Priority: uint64(pipe.Priority()), //nolint:gosec
-		Pipeline: pipe.Name(),
-		Driver:   pipe.Driver(),
-		Queue:    topics(d.cfg),
-		Ready:    d.listeners.Load() > 0,
+		Priority:     uint64(pipe.Priority()), //nolint:gosec
+		Pipeline:     pipe.Name(),
+		Driver:       pipe.Driver(),
+		Queue:        topics(d.cfg),
+		Ready:        ready,
+		ErrorMessage: errMsg,
 	}, nil
 }
 
@@ -313,20 +333,22 @@ func (d *Driver) Pause(ctx context.Context, p string) error {
 		return errors.Errorf("no such pipeline: %s", pipe.Name())
 	}
 
-	l := d.listeners.Load()
-	// no active listeners
-	if l == 0 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.listeners.Load() == 0 {
 		return errors.Str("no active listeners, nothing to pause")
 	}
 
-	d.mu.Lock()
+	d.paused.Store(true)
 	if d.cfg.ConsumerOpts != nil {
-		d.kafkaClient.PauseFetchTopics(d.cfg.ConsumerOpts.Topics...)
+		if len(d.cfg.ConsumerOpts.Topics) > 0 {
+			d.kafkaClient.PauseFetchTopics(d.cfg.ConsumerOpts.Topics...)
+		} else if parts := configuredPartitions(d.cfg.ConsumerOpts.ConsumePartitions); len(parts) > 0 {
+			d.kafkaClient.PauseFetchPartitions(parts)
+		}
 	}
-	d.mu.Unlock()
-
-	// remove active listener
-	d.listeners.Add(^uint32(0))
+	d.listeners.Store(0)
 
 	d.log.Debug("pipeline was paused", "driver", pipe.Driver(), "pipeline", pipe.Name(), "start", start, "elapsed", time.Since(start).Milliseconds())
 
@@ -344,11 +366,24 @@ func (d *Driver) Resume(ctx context.Context, p string) error {
 		return errors.Errorf("no such pipeline: %s", pipe.Name())
 	}
 
-	l := d.listeners.Load()
-	// no active listeners
-	if l == 1 {
+	d.mu.Lock()
+	if d.listeners.Load() == 1 {
+		d.mu.Unlock()
 		return errors.Str("kafka listener is already in the active state")
 	}
+
+	d.stats.markActive(time.Now())
+	d.listeners.Store(1)
+	d.paused.Store(false)
+	d.started.Store(true)
+	if d.cfg.ConsumerOpts != nil {
+		if len(d.cfg.ConsumerOpts.Topics) > 0 {
+			d.kafkaClient.ResumeFetchTopics(d.cfg.ConsumerOpts.Topics...)
+		} else if parts := configuredPartitions(d.cfg.ConsumerOpts.ConsumePartitions); len(parts) > 0 {
+			d.kafkaClient.ResumeFetchPartitions(parts)
+		}
+	}
+	d.mu.Unlock()
 
 	d.once.Do(func() {
 		go func() {
@@ -358,15 +393,6 @@ func (d *Driver) Resume(ctx context.Context, p string) error {
 			}
 		}()
 	})
-
-	d.mu.Lock()
-	if d.cfg.ConsumerOpts != nil {
-		d.kafkaClient.ResumeFetchTopics(d.cfg.ConsumerOpts.Topics...)
-	}
-	d.mu.Unlock()
-
-	// set the number of listeners
-	d.listeners.Store(1)
 
 	d.log.Debug("pipeline was resumed", "driver", pipe.Driver(), "pipeline", pipe.Name(), "start", start, "elapsed", time.Since(start).Milliseconds())
 
@@ -517,4 +543,66 @@ func strToBytes(data string) []byte {
 	}
 
 	return unsafe.Slice(unsafe.StringData(data), len(data))
+}
+
+func configuredPartitions(consumePartitions map[string]map[int32]*Offset) map[string][]int32 {
+	if len(consumePartitions) == 0 {
+		return nil
+	}
+
+	out := make(map[string][]int32, len(consumePartitions))
+	for topic, offsets := range consumePartitions {
+		parts := make([]int32, 0, len(offsets))
+		for p := range offsets {
+			parts = append(parts, p)
+		}
+		out[topic] = parts
+	}
+
+	return out
+}
+
+// unmarshalOptions decodes runtime pipeline option JSON and accepts Go duration
+// strings and nanosecond integers for time.Duration fields.
+func unmarshalOptions(raw string, out any) error {
+	return json.Unmarshal([]byte(raw), out, json.WithUnmarshalers(json.UnmarshalFromFunc(unmarshalDuration)))
+}
+
+func unmarshalDuration(dec *jsontext.Decoder, d *time.Duration) error {
+	val, err := dec.ReadValue()
+	if err != nil {
+		return err
+	}
+
+	switch val.Kind() {
+	case jsontext.KindNull:
+		*d = 0
+		return nil
+	case jsontext.KindNumber:
+		ns, err := strconv.ParseInt(string(val), 10, 64)
+		if err != nil {
+			return err
+		}
+		*d = time.Duration(ns)
+		return nil
+	case jsontext.KindString:
+		var s string
+		if err := json.Unmarshal(val, &s); err != nil {
+			return err
+		}
+		if s == "" {
+			*d = 0
+			return nil
+		}
+		parsed, err := time.ParseDuration(s)
+		if err != nil {
+			return err
+		}
+		*d = parsed
+		return nil
+	case jsontext.KindInvalid, jsontext.KindFalse, jsontext.KindTrue, jsontext.KindBeginObject, jsontext.KindEndObject, jsontext.KindBeginArray, jsontext.KindEndArray:
+		return errors.Errorf("invalid duration value: %s", val)
+	}
+
+	return errors.Errorf("invalid duration value: %s", val)
 }
