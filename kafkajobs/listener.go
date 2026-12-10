@@ -12,8 +12,6 @@ import (
 	"github.com/roadrunner-server/events"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
 )
 
 const (
@@ -178,8 +176,14 @@ func (d *Driver) listen() error {
 
 // insert hands the record to the pipeline priority queue inside a listener span.
 func (d *Driver) insert(item *Item) {
-	ctxT, span := d.tracer.Tracer(tracerName).Start(otel.GetTextMapPropagator().Extract(context.Background(), propagation.HeaderCarrier(item.headers)), "kafka_listener")
-	d.prop.Inject(ctxT, propagation.HeaderCarrier(item.headers))
+	ctx := d.prop.Extract(context.Background(), headerCarrier(item.headers))
+	ctx, span := d.tracer.Tracer(tracerName).Start(ctx, "kafka_listener")
+	if span.IsRecording() {
+		if item.headers == nil {
+			item.headers = make(map[string][]string, 2)
+		}
+		d.prop.Inject(ctx, headerCarrier(item.headers))
+	}
 
 	d.pq.Insert(item)
 

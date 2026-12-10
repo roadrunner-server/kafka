@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 const (
@@ -37,7 +38,7 @@ type Driver struct {
 	pq       jobs.Queue
 	pipeline atomic.Pointer[jobs.Pipeline]
 	cfg      *config
-	tracer   *sdktrace.TracerProvider
+	tracer   trace.TracerProvider
 	prop     propagation.TextMapPropagator
 
 	// events
@@ -68,8 +69,9 @@ type Configurer interface {
 func FromConfig(_ context.Context, tracer *sdktrace.TracerProvider, configKey string, log *slog.Logger, cfg Configurer, pipeline jobs.Pipeline, pq jobs.Queue) (*Driver, error) {
 	const op = errors.Op("new_kafka_consumer")
 
-	if tracer == nil {
-		tracer = sdktrace.NewTracerProvider()
+	var tp trace.TracerProvider = noop.NewTracerProvider()
+	if tracer != nil {
+		tp = tracer
 	}
 
 	prop := propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}, jprop.Jaeger{})
@@ -106,7 +108,7 @@ func FromConfig(_ context.Context, tracer *sdktrace.TracerProvider, configKey st
 	eventBus, _ := events.NewEventBus()
 
 	jb := &Driver{
-		tracer: tracer,
+		tracer: tp,
 		prop:   prop,
 		log:    log,
 		pq:     pq,
@@ -141,8 +143,9 @@ func FromConfig(_ context.Context, tracer *sdktrace.TracerProvider, configKey st
 func FromPipeline(_ context.Context, tracer *sdktrace.TracerProvider, pipeline jobs.Pipeline, log *slog.Logger, cfg Configurer, pq jobs.Queue) (*Driver, error) {
 	const op = errors.Op("new_kafka_consumer")
 
-	if tracer == nil {
-		tracer = sdktrace.NewTracerProvider()
+	var tp trace.TracerProvider = noop.NewTracerProvider()
+	if tracer != nil {
+		tp = tracer
 	}
 
 	prop := propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}, jprop.Jaeger{})
@@ -215,7 +218,7 @@ func FromPipeline(_ context.Context, tracer *sdktrace.TracerProvider, pipeline j
 	eventBus, _ := events.NewEventBus()
 
 	jb := &Driver{
-		tracer: tracer,
+		tracer: tp,
 		prop:   prop,
 		log:    log,
 		pq:     pq,
@@ -282,7 +285,7 @@ func (d *Driver) Run(ctx context.Context, p jobs.Pipeline) error {
 func (d *Driver) Push(ctx context.Context, job jobs.Message) error {
 	const op = errors.Op("kafka_push")
 
-	ctx, span := trace.SpanFromContext(ctx).TracerProvider().Tracer(tracerName).Start(ctx, "kafka_push")
+	ctx, span := d.tracer.Tracer(tracerName).Start(ctx, "kafka_push")
 	defer span.End()
 
 	// load atomic value
@@ -436,8 +439,14 @@ func (d *Driver) Stop(ctx context.Context) error {
 func (d *Driver) handleItem(ctx context.Context, msg *Item) error {
 	const op = errors.Op("kafka_handle_item")
 
+	if trace.SpanFromContext(ctx).IsRecording() {
+		if msg.headers == nil {
+			msg.headers = make(map[string][]string, 2)
+		}
+		d.prop.Inject(ctx, headerCarrier(msg.headers))
+	}
+
 	kh := make([]kgo.RecordHeader, 0, len(msg.headers))
-	d.prop.Inject(ctx, propagation.HeaderCarrier(msg.headers))
 
 	// only 1 header per key is supported
 	// RR_HEADERS
