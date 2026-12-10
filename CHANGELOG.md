@@ -1,5 +1,17 @@
 # Changelog
 
+## [6.2.0](https://github.com/roadrunner-server/kafka/compare/v6.1.2...v6.2.0) (2026-12-10)
+
+
+### Features
+
+* **kafka:** add consumer-group options, poll metrics, and health check ([#663](https://github.com/roadrunner-server/kafka/issues/663)) ([b092a42](https://github.com/roadrunner-server/kafka/commit/b092a42d7f7fc3e266fb9efb97e59769e8bae276))
+
+
+### Bug Fixes
+
+* **otel:** propagate trace headers case-insensitively and use noop fallback ([#670](https://github.com/roadrunner-server/kafka/issues/670)) ([c6b6cbf](https://github.com/roadrunner-server/kafka/commit/c6b6cbff64e63e422b0ff7a1b438337a71b17807))
+
 ## [6.1.2](https://github.com/roadrunner-server/kafka/compare/v6.1.1...v6.1.2) (2026-12-01)
 
 
