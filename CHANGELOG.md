@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.2.0 (2026-12-11)
+
+### 🎯 Core
+
+- ✨ **Consumer-group options, poll metrics, and health check**: Add `group_options.session_timeout`, `rebalance_timeout`, `heartbeat_interval`, `balancers`, and `consumer_options.max_poll_interval`, export consumer poll and partition Prometheus metrics, commit marked offsets on partition revoke, and add an opt-in consumer poll health check. See [PR #663](https://github.com/roadrunner-server/kafka/pull/663) and [roadrunner#2476](https://github.com/roadrunner-server/roadrunner/issues/2476).
+- 🐛 **OpenTelemetry trace headers**: Propagate Kafka job trace headers case-insensitively, guard injection with `IsRecording()`, and replace the SDK tracer fallback with `noop.NewTracerProvider()`. See [PR #670](https://github.com/roadrunner-server/kafka/pull/670) and [roadrunner#2491](https://github.com/roadrunner-server/roadrunner/issues/2491).
+- 📦 **Dependencies**: Add `github.com/prometheus/client_golang` `v1.25.0` and `github.com/prometheus/client_model` `v0.6.3`, update `github.com/twmb/franz-go` to `v1.22.4`, `github.com/aws/aws-sdk-go-v2/config` to `v1.33.28`, OpenTelemetry packages to `v1.48.0`, test dependencies, and the Go toolchain in `go.mod`, `tests/go.mod`, and `go.work` to `go1.27.5`.
+
 ## [6.1.2](https://github.com/roadrunner-server/kafka/compare/v6.1.1...v6.1.2) (2026-12-01)
 
 
