@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.2.2 (2026-12-23)
+
+### 🎯 Core
+
+- 🔧 **Tests**: Replace the deprecated `github.com/docker/docker` module in `tests/durability_test.go` and `tests/go.mod` with `github.com/moby/moby/client` `v0.6.4` and `github.com/moby/moby/api` `v1.57.1`. See [PR #676](https://github.com/roadrunner-server/kafka/pull/676).
+
 ## 6.2.1 (2026-12-23)
 
 ### 🎯 Core
