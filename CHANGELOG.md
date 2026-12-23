@@ -1,11 +1,10 @@
 # Changelog
 
-## [6.2.1](https://github.com/roadrunner-server/kafka/compare/v6.2.0...v6.2.1) (2026-12-23)
+## 6.2.1 (2026-12-23)
 
+### 🎯 Core
 
-### Miscellaneous Chores
-
-* **release:** prepare v6.2.1 release ([d125827](https://github.com/roadrunner-server/kafka/commit/d125827975ad69b02159e0654ea9a7719a463417))
+- 📦 **Dependencies**: Update `github.com/twmb/franz-go` to `v1.22.5`, `github.com/pierrec/lz4/v4` to `v4.2.0`, `github.com/klauspost/compress` to `v1.21.0`, `github.com/aws/aws-sdk-go-v2` to `v1.51.2`, `github.com/aws/aws-sdk-go-v2/config` to `v1.34.3`, `github.com/aws/smithy-go` to `v1.32.0`, and test dependencies.
 
 ## 6.2.0 (2026-12-11)
 
