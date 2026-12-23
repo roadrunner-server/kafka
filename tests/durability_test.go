@@ -3,18 +3,15 @@ package tests
 import (
 	"context"
 	"fmt"
-	"io"
+	"net/netip"
 	"testing"
 	"time"
 
 	"tests/helpers"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/jsonmessage"
-	"github.com/docker/go-connections/nat"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -36,57 +33,62 @@ func startBroker(t *testing.T, extraEnv ...string) *broker {
 
 	ctx := t.Context()
 
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cli.Close() })
 
 	const networkName = "rr-e2e-tests"
-	_ = cli.NetworkRemove(ctx, networkName)
-	_, err = cli.NetworkCreate(ctx, networkName, network.CreateOptions{})
+	_, _ = cli.NetworkRemove(ctx, networkName, client.NetworkRemoveOptions{})
+	_, err = cli.NetworkCreate(ctx, networkName, client.NetworkCreateOptions{})
 	require.NoError(t, err)
 
-	pull, err := cli.ImagePull(ctx, "confluentinc/cp-kafka:8.1.1", image.PullOptions{})
+	pull, err := cli.ImagePull(ctx, "confluentinc/cp-kafka:8.1.1", client.ImagePullOptions{})
 	require.NoError(t, err)
-	err = jsonmessage.DisplayJSONMessagesStream(pull, io.Discard, 0, false, nil)
-	_ = pull.Close()
-	require.NoError(t, err)
+	require.NoError(t, pull.Wait(ctx))
 
-	k, err := cli.ContainerCreate(ctx, &container.Config{
-		Image: "confluentinc/cp-kafka:8.1.1",
-		Env: append([]string{
-			"KAFKA_NODE_ID=1",
-			"KAFKA_PROCESS_ROLES=broker,controller",
-			"KAFKA_CONTROLLER_QUORUM_VOTERS=1@broker:29093",
-			"KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER",
-			"KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092,CONTROLLER://broker:29093,PLAINTEXT_INTERNAL://broker:29092",
-			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT",
-			"KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:9092,PLAINTEXT_INTERNAL://broker:29092",
-			"KAFKA_LOG_DIRS=/tmp/kraft-combined-logs",
-			"CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk",
-			"AUTO_CREATE_TOPICS_ENABLE=true",
-			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1",
-			"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1",
-			"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1",
-		}, extraEnv...),
-	}, &container.HostConfig{
-		NetworkMode: container.NetworkMode(networkName),
-		PortBindings: nat.PortMap{
-			"9092/tcp": {nat.PortBinding{HostIP: "127.0.0.1", HostPort: "9092"}},
+	k, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &container.Config{
+			Image: "confluentinc/cp-kafka:8.1.1",
+			Env: append([]string{
+				"KAFKA_NODE_ID=1",
+				"KAFKA_PROCESS_ROLES=broker,controller",
+				"KAFKA_CONTROLLER_QUORUM_VOTERS=1@broker:29093",
+				"KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER",
+				"KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092,CONTROLLER://broker:29093,PLAINTEXT_INTERNAL://broker:29092",
+				"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT",
+				"KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:9092,PLAINTEXT_INTERNAL://broker:29092",
+				"KAFKA_LOG_DIRS=/tmp/kraft-combined-logs",
+				"CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk",
+				"AUTO_CREATE_TOPICS_ENABLE=true",
+				"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1",
+				"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1",
+				"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1",
+			}, extraEnv...),
 		},
-	}, &network.NetworkingConfig{
-		EndpointsConfig: map[string]*network.EndpointSettings{networkName: {}},
-	}, nil, "broker")
+		HostConfig: &container.HostConfig{
+			NetworkMode: container.NetworkMode(networkName),
+			PortBindings: network.PortMap{
+				network.MustParsePort("9092/tcp"): {
+					{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: "9092"},
+				},
+			},
+		},
+		NetworkingConfig: &network.NetworkingConfig{
+			EndpointsConfig: map[string]*network.EndpointSettings{networkName: {}},
+		},
+		Name: "broker",
+	})
 	require.NoError(t, err)
 
 	b := &broker{cli: cli, id: k.ID}
-	require.NoError(t, cli.ContainerStart(ctx, k.ID, container.StartOptions{}))
+	_, err = cli.ContainerStart(ctx, k.ID, client.ContainerStartOptions{})
+	require.NoError(t, err)
 
 	t.Cleanup(func() {
 		bg := context.Background()
-		timeout := 10
-		_ = cli.ContainerStop(bg, k.ID, container.StopOptions{Signal: "SIGKILL", Timeout: &timeout})
-		_ = cli.ContainerRemove(bg, k.ID, container.RemoveOptions{RemoveVolumes: true, Force: true})
-		_ = cli.NetworkRemove(bg, networkName)
+		_, _ = cli.ContainerStop(bg, k.ID, client.ContainerStopOptions{Signal: "SIGKILL", Timeout: new(10)})
+		_, _ = cli.ContainerRemove(bg, k.ID, client.ContainerRemoveOptions{RemoveVolumes: true, Force: true})
+		_, _ = cli.NetworkRemove(bg, networkName, client.NetworkRemoveOptions{})
 	})
 
 	// the driver pings at boot and fails Serve when the broker is not ready,
@@ -118,17 +120,18 @@ func waitBrokerUp(t *testing.T) {
 func (b *broker) kill(t *testing.T) {
 	t.Helper()
 
-	timeout := 10
-	require.NoError(t, b.cli.ContainerStop(context.Background(), b.id, container.StopOptions{
+	_, err := b.cli.ContainerStop(t.Context(), b.id, client.ContainerStopOptions{
 		Signal:  "SIGKILL",
-		Timeout: &timeout,
-	}))
+		Timeout: new(10),
+	})
+	require.NoError(t, err)
 }
 
 func (b *broker) start(t *testing.T) {
 	t.Helper()
 
-	require.NoError(t, b.cli.ContainerStart(context.Background(), b.id, container.StartOptions{}))
+	_, err := b.cli.ContainerStart(t.Context(), b.id, client.ContainerStartOptions{})
+	require.NoError(t, err)
 	waitBrokerUp(t)
 }
 
