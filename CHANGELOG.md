@@ -1,13 +1,10 @@
 # Changelog
 
-## [6.2.2](https://github.com/roadrunner-server/kafka/compare/v6.2.1...v6.2.2) (2026-12-23)
+## 6.2.2 (2026-12-23)
 
+### 🎯 Core
 
-### Bug Fixes
-
-* **tests:** migrate durability tests to moby/moby/client ([d68a70b](https://github.com/roadrunner-server/kafka/commit/d68a70bf769a84061df5788df28a47b3ca890e06))
-* **tests:** migrate durability tests to moby/moby/client ([d68a70b](https://github.com/roadrunner-server/kafka/commit/d68a70bf769a84061df5788df28a47b3ca890e06))
-* **tests:** migrate durability tests to moby/moby/client ([707b393](https://github.com/roadrunner-server/kafka/commit/707b3938191e8d869e41e6cfde96e8b7e29a38f1))
+- 🔧 **Tests**: Replace the deprecated `github.com/docker/docker` module in `tests/durability_test.go` and `tests/go.mod` with `github.com/moby/moby/client` `v0.6.4` and `github.com/moby/moby/api` `v1.57.1`. See [PR #676](https://github.com/roadrunner-server/kafka/pull/676).
 
 ## 6.2.1 (2026-12-23)
 
