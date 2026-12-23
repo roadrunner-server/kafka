@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.2.1](https://github.com/roadrunner-server/kafka/compare/v6.2.0...v6.2.1) (2026-12-23)
+
+
+### Miscellaneous Chores
+
+* **release:** prepare v6.2.1 release ([d125827](https://github.com/roadrunner-server/kafka/commit/d125827975ad69b02159e0654ea9a7719a463417))
+
 ## 6.2.0 (2026-12-11)
 
 ### 🎯 Core
