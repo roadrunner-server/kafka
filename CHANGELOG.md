@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.2.1 (2026-12-23)
+
+### 🎯 Core
+
+- 📦 **Dependencies**: Update `github.com/twmb/franz-go` to `v1.22.5`, `github.com/pierrec/lz4/v4` to `v4.2.0`, `github.com/klauspost/compress` to `v1.21.0`, `github.com/aws/aws-sdk-go-v2` to `v1.51.2`, `github.com/aws/aws-sdk-go-v2/config` to `v1.34.3`, `github.com/aws/smithy-go` to `v1.32.0`, and test dependencies.
+
 ## 6.2.0 (2026-12-11)
 
 ### 🎯 Core
