@@ -12,6 +12,7 @@ import (
 
 	"tests/helpers"
 
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/roadrunner-server/informer/v6"
@@ -26,10 +27,11 @@ import (
 )
 
 const (
-	initAddr    = "127.0.0.1:6001"
-	pqAddr      = "127.0.0.1:6002"
-	serialAddr  = "127.0.0.1:6004"
-	metricsAddr = "127.0.0.1:6005"
+	initAddr        = "127.0.0.1:6001"
+	pqAddr          = "127.0.0.1:6002"
+	serialAddr      = "127.0.0.1:6004"
+	metricsAddr     = "127.0.0.1:6005"
+	serialRetryAddr = "127.0.0.1:6006"
 )
 
 func jobsPlugins() []any {
@@ -509,6 +511,76 @@ func TestGroupOptionsMetricsAndPollHealth(t *testing.T) {
 	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	require.Empty(t, mfs)
+}
+
+// TestSerialRetryOnFail verifies bounded retry_on_fail behavior on a Serial
+// pipeline: a single worker crash retries in order, a poison record drops after
+// max_retries without stalling later records, and explicit PHP nack(false)
+// drops immediately without consuming retry_on_fail.
+func TestSerialRetryOnFail(t *testing.T) {
+	const (
+		topic    = "foo-serial-retry"
+		pipeline = "test-serial-retry"
+	)
+
+	t.Setenv("RR_KAFKA_RETRY_MARKER_DIR", t.TempDir())
+	helpers.CleanupTopics(t, topic)
+	helpers.CreateTopic(t, topic, 1)
+
+	kp := &kafkaPlugin.Plugin{}
+	plugins := []any{
+		&server.Plugin{},
+		&rpcPlugin.Plugin{},
+		&jobs.Plugin{},
+		&resetter.Plugin{},
+		&informer.Plugin{},
+		kp,
+	}
+
+	rr, stop := helpers.Start(t, "configs/.rr-kafka-serial-retry.yaml", plugins,
+		helpers.WithObservedLogger(),
+		helpers.WithTCPProbe(serialRetryAddr),
+	)
+
+	reg := prometheus.NewPedanticRegistry()
+	for _, c := range kp.MetricsCollector() {
+		require.NoError(t, reg.Register(c))
+	}
+
+	runID := uuid.NewString()
+	crashOnce := "crash-once:" + runID
+	poison := "poison:" + runID
+	nackDrop := "nack-drop:" + runID
+
+	sequence := []string{crashOnce, "ok-1", poison, "ok-2", nackDrop, "ok-3"}
+	for _, payload := range sequence {
+		helpers.PushToPartition(serialRetryAddr, pipeline, topic, 0, payload)(t)
+	}
+
+	rr.WaitLog(t, "job was processed successfully", 4)
+
+	want := []string{
+		crashOnce, crashOnce,
+		"ok-1",
+		poison, poison, poison,
+		"ok-2",
+		nackDrop,
+		"ok-3",
+	}
+	require.Equal(t, want, startedIDs(rr))
+
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	requeues, ok := gatherMetricValue(mfs, "rr_kafka_consumer_nack_requeues_total", map[string]string{"pipeline": pipeline})
+	require.True(t, ok)
+	require.InDelta(t, 3, requeues, 1e-6)
+	dropped, ok := gatherMetricValue(mfs, "rr_kafka_consumer_nack_dropped_total", map[string]string{"pipeline": pipeline})
+	require.True(t, ok)
+	require.InDelta(t, 1, dropped, 1e-6)
+
+	helpers.DestroyPipelines(serialRetryAddr, pipeline)(t)
+	rr.WaitLog(t, "pipeline was stopped", 1)
+	stop()
 }
 
 func gatherMetricValue(families []*dto.MetricFamily, name string, labels map[string]string) (float64, bool) {
