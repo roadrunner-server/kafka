@@ -100,3 +100,55 @@ func TestGroupOptionsJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryOnFailJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    ConsumerOpts
+		wantErr bool
+	}{
+		{
+			name: "duration string",
+			raw:  `{"topics":["t"],"retry_on_fail":{"max_retries":3,"delay":"2s"}}`,
+			want: ConsumerOpts{
+				Topics:      []string{"t"},
+				RetryOnFail: &RetryOnFail{MaxRetries: 3, Delay: 2 * time.Second},
+			},
+		},
+		{
+			name: "nanosecond integer",
+			raw:  `{"topics":["t"],"retry_on_fail":{"max_retries":2,"delay":500000000}}`,
+			want: ConsumerOpts{
+				Topics:      []string{"t"},
+				RetryOnFail: &RetryOnFail{MaxRetries: 2, Delay: 500 * time.Millisecond},
+			},
+		},
+		{
+			name: "omitted delay stays zero before defaulting",
+			raw:  `{"topics":["t"],"retry_on_fail":{"max_retries":4}}`,
+			want: ConsumerOpts{
+				Topics:      []string{"t"},
+				RetryOnFail: &RetryOnFail{MaxRetries: 4},
+			},
+		},
+		{
+			name:    "invalid duration string rejected",
+			raw:     `{"topics":["t"],"retry_on_fail":{"max_retries":2,"delay":"soon"}}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var got ConsumerOpts
+			err := unmarshalOptions(tc.raw, &got)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}

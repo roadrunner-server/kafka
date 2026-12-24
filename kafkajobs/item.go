@@ -1,8 +1,10 @@
 package kafkajobs
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"log/slog"
 	"maps"
 	"sync"
 	"sync/atomic"
@@ -33,10 +35,18 @@ type Item struct {
 
 	// kafka related fields
 	// private (used to commit messages)
-	stopped   *atomic.Uint64
-	commitsCh chan *kgo.Record
-	pq        jobs.Queue
-	record    *kgo.Record
+	stopped     *atomic.Uint64
+	cancelCtx   context.Context
+	lease       *partitionLease
+	marker      commitMarker
+	pq          jobs.Queue
+	record      *kgo.Record
+	retryMax    int
+	retryDelay  time.Duration
+	nackRetries atomic.Int64
+	settled     atomic.Bool
+	stats       *consumerStats
+	log         *slog.Logger
 
 	// done is closed when a worker reply settles the record. The Serial
 	// listener waits on it before it inserts the next record of the partition.
@@ -120,37 +130,99 @@ func (i *Item) Context() ([]byte, error) {
 	return ctx, nil
 }
 
-func (i *Item) Ack() error {
-	// check if we have jobs in worker, but the consumer was already stopped
-	// TODO: should not be needed after logic update
-	if i.stopped.Load() == 1 {
-		return errors.Str("failed to acknowledge the JOB, the pipeline is probably stopped")
-	}
-	select {
-	case i.commitsCh <- i.record:
-		i.release()
-		return nil
-	default:
-		return errors.Str("failed to acknowledge the JOB, the pipeline is probably stopped")
-	}
+type contextInserter interface {
+	InsertContext(context.Context, jobs.Job) error
 }
 
-// Nack skips the record: the next commit on the partition moves past its
-// offset. The only work is to open the serial gate.
+func insertItem(pq jobs.Queue, item *Item) bool {
+	if inserter, ok := pq.(contextInserter); ok && item.cancelCtx != nil {
+		return inserter.InsertContext(item.cancelCtx, item) == nil
+	}
+	pq.Insert(item)
+	return true
+}
+
+func (i *Item) Ack() error {
+	if err := i.checkActive("acknowledge"); err != nil {
+		return err
+	}
+	if !i.settled.CompareAndSwap(false, true) {
+		return nil
+	}
+	if i.lease != nil && !i.lease.markCommit(i.marker, i.record) {
+		return i.inactiveError("acknowledge")
+	}
+
+	i.release()
+	return nil
+}
+
+// Nack skips the record by default. When retry_on_fail is configured, Nack
+// requeues the record in memory up to retryMax times before dropping it.
 func (i *Item) Nack() error {
+	if i.retryMax <= 0 {
+		i.settled.Store(true)
+		i.release()
+		return nil
+	}
+
+	if i.settled.Load() {
+		return nil
+	}
+
+	if err := i.checkActive("negatively acknowledge"); err != nil {
+		i.release()
+		return err
+	}
+
+	attempt := i.nackRetries.Add(1)
+	if attempt <= int64(i.retryMax) {
+		if i.settled.Load() {
+			return nil
+		}
+		if i.log != nil {
+			i.log.Warn("requeuing failed kafka record after nack",
+				"id", i.ID(),
+				"topic", i.Options.Queue,
+				"partition", i.Options.Partition,
+				"offset", i.Options.Offset,
+				"attempt", attempt,
+				"max_retries", i.retryMax,
+				"delay", i.retryDelay)
+		}
+		i.scheduleRequeue(nil, i.retryDelay, true)
+		return nil
+	}
+
+	if !i.settled.CompareAndSwap(false, true) {
+		return nil
+	}
+	if i.stats != nil {
+		i.stats.nackDroppedTotal.Add(1)
+	}
+	if i.log != nil {
+		i.log.Error("dropping failed kafka record after exhausting nack retries",
+			"id", i.ID(),
+			"topic", i.Options.Queue,
+			"partition", i.Options.Partition,
+			"offset", i.Options.Offset,
+			"max_retries", i.retryMax)
+	}
 	i.release()
 	return nil
 }
 
 func (i *Item) NackWithOptions(requeue bool, delay int) error {
-	if i.stopped.Load() == 1 {
-		return errors.Str("failed to NackWithOptions the JOB, the pipeline is probably stopped")
+	if err := i.checkActive("NackWithOptions"); err != nil {
+		return err
 	}
 
 	if requeue {
-		return i.Requeue(nil, delay)
+		i.scheduleRequeue(nil, time.Duration(delay)*time.Second, false)
+		return nil
 	}
 
+	i.settled.Store(true)
 	i.release()
 
 	return nil
@@ -161,24 +233,82 @@ func (i *Item) NackWithOptions(requeue bool, delay int) error {
 // every consumer group of that topic. The serial gate stays closed, so the
 // retry is the next record of its partition.
 func (i *Item) Requeue(headers map[string][]string, delay int) error {
-	// check if we have jobs in worker, but the consumer was already stopped
-	// TODO: should not be needed after logic update
-	if i.stopped.Load() == 1 {
-		return errors.Str("failed to requeue the JOB, the pipeline is probably stopped")
+	if err := i.checkActive("requeue"); err != nil {
+		return err
 	}
 
-	maps.Copy(i.headers, headers)
+	i.scheduleRequeue(headers, time.Duration(delay)*time.Second, false)
+	return nil
+}
 
-	// Insert blocks while the queue is full, so it must not run on the jobs poller goroutine
-	time.AfterFunc(time.Duration(delay)*time.Second, func() {
-		if i.stopped.Load() == 1 {
+func (i *Item) scheduleRequeue(headers map[string][]string, delay time.Duration, countNackRequeue bool) {
+	if len(headers) > 0 {
+		if i.headers == nil {
+			i.headers = make(map[string][]string, len(headers))
+		}
+		maps.Copy(i.headers, headers)
+	}
+
+	// Insert blocks while the queue is full, so it must not run on the jobs poller goroutine.
+	go func() {
+		if !i.waitRetryDelay(delay) || i.stale() {
 			return
 		}
+		if !insertItem(i.pq, i) {
+			return
+		}
+		if countNackRequeue && i.stats != nil {
+			i.stats.nackRequeuesTotal.Add(1)
+		}
+	}()
+}
 
-		i.pq.Insert(i)
-	})
+func (i *Item) waitRetryDelay(delay time.Duration) bool {
+	if delay <= 0 {
+		return true
+	}
 
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	var cancelDone <-chan struct{}
+	if i.cancelCtx != nil {
+		cancelDone = i.cancelCtx.Done()
+	}
+
+	select {
+	case <-timer.C:
+		return true
+	case <-cancelDone:
+		return false
+	}
+}
+
+func (i *Item) isStopped() bool {
+	return i.stopped != nil && i.stopped.Load() == 1
+}
+
+func (i *Item) isRevoked() bool {
+	return i.cancelCtx != nil && i.cancelCtx.Err() != nil
+}
+
+func (i *Item) inactiveError(action string) error {
+	if i.isStopped() {
+		return errors.Errorf("failed to %s the JOB, the pipeline is probably stopped", action)
+	}
+	i.release()
+	return errors.Errorf("failed to %s the JOB, the partition was revoked", action)
+}
+
+func (i *Item) checkActive(action string) error {
+	if i.isStopped() || i.isRevoked() {
+		return i.inactiveError(action)
+	}
 	return nil
+}
+
+func (i *Item) stale() bool {
+	return i.settled.Load() || i.isStopped() || i.isRevoked()
 }
 
 // Respond is not used and presented to satisfy the Job interface

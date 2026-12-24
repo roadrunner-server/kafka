@@ -115,3 +115,47 @@ func TestPipelineConsumerMaxPollInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestPipelineConsumerRetryOnFail(t *testing.T) {
+	tests := []struct {
+		name         string
+		consumerOpts string
+		wantErr      string
+	}{
+		{
+			name:         "duration string",
+			consumerOpts: `{"topics":["test"],"pipelining_strategy":"Serial","retry_on_fail":{"max_retries":3,"delay":"2s"}}`,
+			wantErr:      "kafka_ping",
+		},
+		{
+			name:         "nanosecond integer",
+			consumerOpts: `{"topics":["test"],"pipelining_strategy":"Serial","retry_on_fail":{"max_retries":2,"delay":500000000}}`,
+			wantErr:      "kafka_ping",
+		},
+		{
+			name:         "zero max_retries rejected",
+			consumerOpts: `{"topics":["test"],"retry_on_fail":{"max_retries":0,"delay":"1s"}}`,
+			wantErr:      "retry_on_fail.max_retries must be positive",
+		},
+		{
+			name:         "delay below minimum rejected",
+			consumerOpts: `{"topics":["test"],"retry_on_fail":{"max_retries":2,"delay":"50ms"}}`,
+			wantErr:      "retry_on_fail.delay must be at least 100ms",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Plugin{Type: "yaml", ReadInCfg: []byte(`{"version":"3","kafka":{"brokers":["127.0.0.1:1"],"ping":{"timeout":"100ms"}}}`)}
+			require.NoError(t, cfg.Init())
+			pipeline := jobs.Pipeline{
+				"name":             "retry-on-fail",
+				"driver":           "kafka",
+				"consumer_options": tc.consumerOpts,
+			}
+
+			_, err := kafkajobs.FromPipeline(t.Context(), nil, pipeline, slog.Default(), cfg, nil)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}

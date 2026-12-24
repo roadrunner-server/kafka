@@ -82,7 +82,6 @@ func newTraceTestDriver(t *testing.T, tp trace.TracerProvider, hook kgo.Hook) (*
 		tracer:      tp,
 		prop:        propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}, jprop.Jaeger{}),
 		kafkaClient: cl,
-		recordsCh:   make(chan *kgo.Record, 4),
 		cfg:         &config{},
 	}
 
@@ -226,7 +225,7 @@ func TestTracePropagationPushAndConsumeActiveOTEL(t *testing.T) {
 			maps.Copy(expectedWire, tc.extraWantHeaders)
 			require.Equal(t, expectedWire, recordNonRRHeaders(wireRec.Headers))
 
-			drv.insert(fromConsumer(wireRec, drv.pq, drv.recordsCh, &drv.stopped))
+			drv.insert(fromConsumer(wireRec, drv.pq, &drv.stopped))
 			consumed := <-q
 
 			var kafkaListenerSpan tracetest.SpanStub
@@ -334,7 +333,7 @@ func TestTracePropagationDirectMessageActiveOTEL(t *testing.T) {
 					Key:     []byte("job-1"),
 					Value:   []byte(`{"ok":true}`),
 					Headers: tc.recordHeaders,
-				}, drv.pq, drv.recordsCh, &drv.stopped)
+				}, drv.pq, &drv.stopped)
 			}
 
 			drv.insert(item)
@@ -460,7 +459,7 @@ func TestTracePropagationNonRecordingOTEL(t *testing.T) {
 			wireRec := recs[0]
 			require.Equal(t, tc.wantWireHeaders, recordNonRRHeaders(wireRec.Headers))
 
-			drv.insert(fromConsumer(wireRec, drv.pq, drv.recordsCh, &drv.stopped))
+			drv.insert(fromConsumer(wireRec, drv.pq, &drv.stopped))
 			consumed := <-q
 			require.Equal(t, tc.wantConsumedExtra, consumed.Headers())
 

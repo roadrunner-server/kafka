@@ -145,8 +145,15 @@ type ConsumerOpts struct {
 	MinFetchMessageSize int32                        `mapstructure:"min_fetch_message_size" json:"min_fetch_message_size"`
 	PipeliningStrategy  PipeliningStrategy           `mapstructure:"pipelining_strategy" json:"pipelining_strategy"`
 	MaxPollInterval     time.Duration                `mapstructure:"max_poll_interval" json:"max_poll_interval"`
+	RetryOnFail         *RetryOnFail                 `mapstructure:"retry_on_fail" json:"retry_on_fail"`
 	ConsumePartitions   map[string]map[int32]*Offset `mapstructure:"consume_partitions" json:"consume_partitions"`
 	ConsumerOffset      *Offset                      `mapstructure:"consumer_offset" json:"consumer_offset"`
+}
+
+// RetryOnFail configures bounded in-memory retries for plain Nack failures.
+type RetryOnFail struct {
+	MaxRetries int           `mapstructure:"max_retries" json:"max_retries"`
+	Delay      time.Duration `mapstructure:"delay" json:"delay"`
 }
 
 // PipeliningStrategy sets how many records of one partition the listener keeps

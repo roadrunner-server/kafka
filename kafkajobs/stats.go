@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/roadrunner-server/api-plugins/v6/status"
@@ -49,16 +50,20 @@ type ConsumerSnapshot struct {
 	AssignedPartitions int
 	PollsTotal         uint64
 	LastPollTimestamp  float64
+	NackRequeuesTotal  uint64
+	NackDroppedTotal   uint64
 	Partitions         []PartitionProgress
 }
 
 type consumerStats struct {
-	mu            sync.RWMutex
-	assigned      map[partitionKey]*partitionState
-	assignedSince time.Time
-	activeSince   time.Time
-	lastPollAt    time.Time
-	pollsTotal    uint64
+	mu                sync.RWMutex
+	assigned          map[partitionKey]*partitionState
+	assignedSince     time.Time
+	activeSince       time.Time
+	lastPollAt        time.Time
+	pollsTotal        uint64
+	nackRequeuesTotal atomic.Uint64
+	nackDroppedTotal  atomic.Uint64
 }
 
 func newConsumerStats(cfg *config) *consumerStats {
@@ -157,27 +162,36 @@ func (s *consumerStats) recordPollProgress(now time.Time) {
 	s.mu.Unlock()
 }
 
+func (d *Driver) onPartitionsAssigned(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
+	d.leases.assign(assigned)
+	d.stats.onAssigned(assigned, time.Now())
+}
+
+func (d *Driver) onPartitionsRevoked(ctx context.Context, cl *kgo.Client, revoked map[string][]int32) {
+	d.leases.revoke(revoked)
+	// Match franz-go's default revoke hook for AutoCommitMarks: flush
+	// only marked (acknowledged) offsets synchronously before rebalance.
+	// https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#Client.CommitMarkedOffsets
+	if err := cl.CommitMarkedOffsets(ctx); err != nil {
+		d.log.Warn("failed to commit marked offsets on partition revoke", "error", err)
+	}
+	d.stats.onRemoved(revoked)
+}
+
+func (d *Driver) onPartitionsLost(_ context.Context, _ *kgo.Client, lost map[string][]int32) {
+	d.leases.revoke(lost)
+	d.stats.onRemoved(lost)
+}
+
 func (d *Driver) groupHooks() []kgo.Opt {
 	if d.cfg == nil || d.cfg.GroupOpts == nil {
 		return nil
 	}
 
 	return []kgo.Opt{
-		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
-			d.stats.onAssigned(assigned, time.Now())
-		}),
-		kgo.OnPartitionsRevoked(func(ctx context.Context, cl *kgo.Client, revoked map[string][]int32) {
-			// Match franz-go's default revoke hook for AutoCommitMarks: flush
-			// only marked (acknowledged) offsets synchronously before rebalance.
-			// https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#Client.CommitMarkedOffsets
-			if err := cl.CommitMarkedOffsets(ctx); err != nil {
-				d.log.Warn("failed to commit marked offsets on partition revoke", "error", err)
-			}
-			d.stats.onRemoved(revoked)
-		}),
-		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, lost map[string][]int32) {
-			d.stats.onRemoved(lost)
-		}),
+		kgo.OnPartitionsAssigned(d.onPartitionsAssigned),
+		kgo.OnPartitionsRevoked(d.onPartitionsRevoked),
+		kgo.OnPartitionsLost(d.onPartitionsLost),
 	}
 }
 
@@ -216,6 +230,8 @@ func (d *Driver) Snapshot() (ConsumerSnapshot, bool) {
 		Pipeline:           (*pipe).Name(),
 		AssignedPartitions: len(d.stats.assigned),
 		PollsTotal:         d.stats.pollsTotal,
+		NackRequeuesTotal:  d.stats.nackRequeuesTotal.Load(),
+		NackDroppedTotal:   d.stats.nackDroppedTotal.Load(),
 		Partitions:         make([]PartitionProgress, 0, len(d.stats.assigned)),
 	}
 	if !d.stats.lastPollAt.IsZero() {

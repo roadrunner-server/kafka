@@ -22,6 +22,8 @@ type metricsCollector struct {
 
 	lastPollTimestampDesc *prometheus.Desc
 	pollsTotalDesc        *prometheus.Desc
+	nackRequeuesDesc      *prometheus.Desc
+	nackDroppedDesc       *prometheus.Desc
 	assignedPartsDesc     *prometheus.Desc
 	partOffsetDesc        *prometheus.Desc
 	partCommittedDesc     *prometheus.Desc
@@ -40,6 +42,18 @@ func newMetricsCollector(p *Plugin) *metricsCollector {
 		pollsTotalDesc: prometheus.NewDesc(
 			prometheus.BuildFQName(metricsNamespace, "", "consumer_polls_total"),
 			"Total number of completed Kafka consumer polls.",
+			[]string{"pipeline"},
+			nil,
+		),
+		nackRequeuesDesc: prometheus.NewDesc(
+			prometheus.BuildFQName(metricsNamespace, "", "consumer_nack_requeues_total"),
+			"Total number of Kafka records requeued after Nack.",
+			[]string{"pipeline"},
+			nil,
+		),
+		nackDroppedDesc: prometheus.NewDesc(
+			prometheus.BuildFQName(metricsNamespace, "", "consumer_nack_dropped_total"),
+			"Total number of Kafka records dropped after exhausting Nack retries.",
 			[]string{"pipeline"},
 			nil,
 		),
@@ -73,6 +87,8 @@ func newMetricsCollector(p *Plugin) *metricsCollector {
 func (c *metricsCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.lastPollTimestampDesc
 	ch <- c.pollsTotalDesc
+	ch <- c.nackRequeuesDesc
+	ch <- c.nackDroppedDesc
 	ch <- c.assignedPartsDesc
 	ch <- c.partOffsetDesc
 	ch <- c.partCommittedDesc
@@ -88,6 +104,8 @@ func (c *metricsCollector) Collect(ch chan<- prometheus.Metric) {
 
 		ch <- prometheus.MustNewConstMetric(c.lastPollTimestampDesc, prometheus.GaugeValue, snap.LastPollTimestamp, snap.Pipeline)
 		ch <- prometheus.MustNewConstMetric(c.pollsTotalDesc, prometheus.CounterValue, float64(snap.PollsTotal), snap.Pipeline)
+		ch <- prometheus.MustNewConstMetric(c.nackRequeuesDesc, prometheus.CounterValue, float64(snap.NackRequeuesTotal), snap.Pipeline)
+		ch <- prometheus.MustNewConstMetric(c.nackDroppedDesc, prometheus.CounterValue, float64(snap.NackDroppedTotal), snap.Pipeline)
 		ch <- prometheus.MustNewConstMetric(c.assignedPartsDesc, prometheus.GaugeValue, float64(snap.AssignedPartitions), snap.Pipeline)
 
 		for _, part := range snap.Partitions {

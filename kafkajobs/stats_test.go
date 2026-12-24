@@ -92,11 +92,10 @@ func (h *syncCaptureHandler) messages() []string {
 
 func newTestDriver(pipeName string, cfg *config) *Driver {
 	d := &Driver{
-		log:       slog.New(slog.DiscardHandler),
-		tracer:    sdktrace.NewTracerProvider(),
-		cfg:       cfg,
-		recordsCh: make(chan *kgo.Record, 10),
-		stats:     newConsumerStats(cfg),
+		log:    slog.New(slog.DiscardHandler),
+		tracer: sdktrace.NewTracerProvider(),
+		cfg:    cfg,
+		stats:  newConsumerStats(cfg),
 	}
 	var pipe jobs.Pipeline = testPipeline{"name": pipeName, "driver": pluginName, "priority": int64(10)}
 	d.pipeline.Store(&pipe)
@@ -226,7 +225,18 @@ func TestConsumerSnapshotPartitions(t *testing.T) {
 		require.Equal(t, "orders", snap.Pipeline)
 		require.Equal(t, 3, snap.AssignedPartitions)
 		require.Equal(t, uint64(1), snap.PollsTotal)
+		require.Equal(t, uint64(0), snap.NackRequeuesTotal)
+		require.Equal(t, uint64(0), snap.NackDroppedTotal)
 		require.InDelta(t, float64(t0.Add(time.Second).UnixNano())/1e9, snap.LastPollTimestamp, 1e-6)
+
+		d.stats.nackRequeuesTotal.Add(1)
+		d.stats.nackRequeuesTotal.Add(1)
+		d.stats.nackDroppedTotal.Add(1)
+
+		snap, ok = d.Snapshot()
+		require.True(t, ok)
+		require.Equal(t, uint64(2), snap.NackRequeuesTotal)
+		require.Equal(t, uint64(1), snap.NackDroppedTotal)
 		require.Equal(t, []PartitionProgress{
 			{Topic: "a", Partition: 0, HasOffset: true, Offset: 14, HasHighWatermark: true, HighWatermark: 15},
 			{Topic: "a", Partition: 2},

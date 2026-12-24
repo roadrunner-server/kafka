@@ -1,7 +1,10 @@
 package kafkajobs
 
 import (
+	"context"
 	"encoding/json/v2"
+	"log/slog"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -10,6 +13,9 @@ import (
 	"github.com/roadrunner-server/api-plugins/v6/jobs"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // testMessage is the jobs.Message the jobs plugin hands to Push.
@@ -98,35 +104,43 @@ func (queue) Remove(string) []jobs.Job { return nil }
 func (queue) ExtractMin() jobs.Job     { return nil }
 func (queue) Len() uint64              { return 0 }
 
-// newItem wires an item to a commit channel and a queue standing in for the
-// listener.
-func newItem(commits chan *kgo.Record, pq jobs.Queue) *Item {
+// newItem wires an item to a queue standing in for the listener.
+func newItem(pq jobs.Queue) *Item {
 	return &Item{
-		Ident:     "job-id",
-		headers:   map[string][]string{},
-		Options:   &Options{Pipeline: "test-1"},
-		stopped:   &atomic.Uint64{},
-		record:    &kgo.Record{Topic: "foo"},
-		commitsCh: commits,
-		pq:        pq,
+		Ident:   "job-id",
+		headers: map[string][]string{},
+		Options: &Options{Pipeline: "test-1"},
+		stopped: &atomic.Uint64{},
+		record:  &kgo.Record{Topic: "foo"},
+		pq:      pq,
 	}
 }
 
-// TestAckCommitsTheRecord checks an ack hands the consumed record back to the
-// listener for the offset commit.
+// TestAckCommitsTheRecord checks an ack marks the consumed record when a
+// partition lease is attached and succeeds directly without a lease.
 func TestAckCommitsTheRecord(t *testing.T) {
-	commits := make(chan *kgo.Record, 1)
-	item := newItem(commits, nil)
+	leases := newPartitionLeases(t.Context())
+	leases.assign(map[string][]int32{"foo": {0}})
+	lease, ok := leases.lease("foo", 0)
+	require.True(t, ok)
+
+	marker := &fakeCommitMarker{}
+	item := newItem(nil)
+	item.lease = lease
+	item.marker = marker
+	item.cancelCtx = lease.ctx
 
 	require.NoError(t, item.Ack())
-	require.Same(t, item.record, <-commits)
+	require.Equal(t, []*kgo.Record{item.record}, marker.marked())
+
+	require.NoError(t, newItem(nil).Ack())
 }
 
 // TestStoppedPipelineRejectsReply covers the guard that keeps a late worker
 // reply from touching a consumer the driver has already torn down.
 func TestStoppedPipelineRejectsReply(t *testing.T) {
 	stopped := func() *Item {
-		i := newItem(make(chan *kgo.Record, 1), make(queue))
+		i := newItem(make(queue))
 		i.stopped.Store(1)
 		return i
 	}
@@ -134,14 +148,6 @@ func TestStoppedPipelineRejectsReply(t *testing.T) {
 	require.ErrorContains(t, stopped().Ack(), "the pipeline is probably stopped")
 	require.ErrorContains(t, stopped().NackWithOptions(true, 0), "the pipeline is probably stopped")
 	require.ErrorContains(t, stopped().Requeue(nil, 0), "the pipeline is probably stopped")
-}
-
-// TestAckOnFullChannel covers the shutdown race: with nobody draining the
-// commit channel, the reply fails instead of blocking a worker forever.
-func TestAckOnFullChannel(t *testing.T) {
-	commits := make(chan *kgo.Record)
-
-	require.ErrorContains(t, newItem(commits, nil).Ack(), "the pipeline is probably stopped")
 }
 
 // TestRetryStaysInThePipeline covers roadrunner#2413: a retry goes back into
@@ -193,7 +199,7 @@ func TestRetryStaysInThePipeline(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				q := make(queue)
-				item := newItem(nil, q)
+				item := newItem(q)
 				item.headers = map[string][]string{"attempts": {"1"}, "keep": {"x"}}
 				start := time.Now()
 
@@ -221,12 +227,12 @@ func TestRetryStaysInThePipeline(t *testing.T) {
 // TestNackIsANoop records the FanOut semantics: a plain nack has no gate to
 // open and nothing to commit.
 func TestNackIsANoop(t *testing.T) {
-	require.NoError(t, newItem(nil, nil).Nack())
+	require.NoError(t, newItem(nil).Nack())
 }
 
 // newSerialItem is newItem with the gate the listener sets in Serial mode.
-func newSerialItem(commits chan *kgo.Record, pq jobs.Queue) *Item {
-	item := newItem(commits, pq)
+func newSerialItem(pq jobs.Queue) *Item {
+	item := newItem(pq)
 	item.done = make(chan struct{})
 	return item
 }
@@ -250,16 +256,13 @@ func TestSerialGate(t *testing.T) {
 		name string
 		// reply is the call the jobs plugin makes for the worker reply
 		reply func(*Item) error
-		// drain gives the commit channel room for the ack; false leaves nobody reading it
-		drain bool
 		// stop marks the pipeline stopped before the reply
 		stop         bool
 		wantErr      string
 		wantReleased bool
 	}{
-		{name: "ack", reply: (*Item).Ack, drain: true, wantReleased: true},
-		{name: "ack on a full commit channel", reply: (*Item).Ack, wantErr: "the pipeline is probably stopped"},
-		{name: "ack on a stopped pipeline", reply: (*Item).Ack, drain: true, stop: true, wantErr: "the pipeline is probably stopped"},
+		{name: "ack", reply: (*Item).Ack, wantReleased: true},
+		{name: "ack on a stopped pipeline", reply: (*Item).Ack, stop: true, wantErr: "the pipeline is probably stopped"},
 		{name: "nack", reply: (*Item).Nack, wantReleased: true},
 		{name: "nack without requeue", reply: func(i *Item) error { return i.NackWithOptions(false, 0) }, wantReleased: true},
 		{name: "nack with requeue", reply: func(i *Item) error { return i.NackWithOptions(true, 0) }},
@@ -269,13 +272,8 @@ func TestSerialGate(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			commits := make(chan *kgo.Record)
-			if tc.drain {
-				commits = make(chan *kgo.Record, 1)
-			}
-
 			// the buffer takes the re-insert of a requeue without a reader
-			item := newSerialItem(commits, make(queue, 1))
+			item := newSerialItem(make(queue, 1))
 			if tc.stop {
 				item.stopped.Store(1)
 			}
@@ -298,8 +296,7 @@ func TestSerialGate(t *testing.T) {
 func TestSerialGateOpensAfterTheRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q := make(queue)
-		commits := make(chan *kgo.Record, 1)
-		item := newSerialItem(commits, q)
+		item := newSerialItem(q)
 		start := time.Now()
 
 		require.NoError(t, item.NackWithOptions(true, 10))
@@ -321,9 +318,546 @@ func TestSerialGateOpensAfterTheRetry(t *testing.T) {
 // TestFanOutItemHasNoGate records that FanOut items carry a nil gate and every
 // reply path tolerates it.
 func TestFanOutItemHasNoGate(t *testing.T) {
-	item := newItem(make(chan *kgo.Record, 1), make(queue, 1))
+	item := newItem(make(queue, 1))
 
 	require.NoError(t, item.Nack())
 	require.NoError(t, item.NackWithOptions(false, 0))
 	require.NoError(t, item.Ack())
+}
+
+func TestRevokedPartitionRejectsReplies(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	tests := []struct {
+		name  string
+		reply func(*Item) error
+	}{
+		{name: "ack", reply: (*Item).Ack},
+		{name: "requeue", reply: func(i *Item) error { return i.Requeue(nil, 0) }},
+		{name: "nack with requeue", reply: func(i *Item) error { return i.NackWithOptions(true, 0) }},
+		{name: "nack without requeue", reply: func(i *Item) error { return i.NackWithOptions(false, 0) }},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			item := newSerialItem(make(queue, 1))
+			item.cancelCtx = ctx
+
+			require.ErrorContains(t, tc.reply(item), "partition was revoked")
+			require.True(t, released(item))
+		})
+	}
+
+	t.Run("fanout item with retry_on_fail rejects Nack when revoked", func(t *testing.T) {
+		item := newItem(make(queue, 1))
+		item.cancelCtx = ctx
+		item.retryMax = 2
+		item.retryDelay = time.Second
+
+		require.ErrorContains(t, item.Nack(), "partition was revoked")
+	})
+}
+
+func TestRetryCanceledOnPartitionRevoke(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		q := make(queue)
+		stats := newConsumerStats(nil)
+		item := newSerialItem(q)
+		item.cancelCtx = ctx
+		item.retryMax = 2
+		item.retryDelay = 10 * time.Second
+		item.stats = stats
+
+		require.NoError(t, item.Nack())
+
+		time.Sleep(5 * time.Second)
+		cancel()
+
+		select {
+		case got := <-q:
+			require.Failf(t, "unexpected retry after revoke", "got %#v", got)
+		case <-time.After(time.Hour):
+		}
+		require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+	})
+}
+
+type blockingContextQueue struct {
+	started chan struct{}
+	done    chan struct{}
+}
+
+func (*blockingContextQueue) Insert(jobs.Job)          { panic("unexpected Insert call") }
+func (*blockingContextQueue) Remove(string) []jobs.Job { return nil }
+func (*blockingContextQueue) ExtractMin() jobs.Job     { return nil }
+func (*blockingContextQueue) Len() uint64              { return 0 }
+
+func (q *blockingContextQueue) InsertContext(ctx context.Context, _ jobs.Job) error {
+	defer close(q.done)
+	close(q.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestBlockedRetryInsertCanceledOnRevoke(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		q := &blockingContextQueue{
+			started: make(chan struct{}),
+			done:    make(chan struct{}),
+		}
+		stats := newConsumerStats(nil)
+
+		item := newSerialItem(q)
+		item.cancelCtx = ctx
+		item.retryMax = 2
+		item.retryDelay = 250 * time.Millisecond
+		item.stats = stats
+
+		require.NoError(t, item.Nack())
+		<-q.started
+
+		cancel()
+		<-q.done
+		synctest.Wait()
+
+		require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+	})
+}
+
+func TestDriverInsertCanceledOnRevoke(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	synctest.Test(t, func(t *testing.T) {
+		q := &blockingContextQueue{
+			started: make(chan struct{}),
+			done:    make(chan struct{}),
+		}
+		d := &Driver{
+			pq:     q,
+			tracer: tp,
+			prop:   propagation.NewCompositeTextMapPropagator(),
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		item := newSerialItem(q)
+		item.cancelCtx = ctx
+
+		insertDone := make(chan struct{})
+		go func() {
+			defer close(insertDone)
+			d.insert(item)
+		}()
+
+		<-q.started
+		cancel()
+		<-q.done
+		<-insertDone
+
+		spans := exp.GetSpans()
+		require.Len(t, spans, 1)
+		require.Equal(t, "kafka_listener", spans[0].Name)
+	})
+}
+
+func TestNackRetryOnFail(t *testing.T) {
+	t.Run("recovers before max_retries", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			q := make(queue)
+			leases := newPartitionLeases(t.Context())
+			leases.assign(map[string][]int32{"foo": {0}})
+			lease, ok := leases.lease("foo", 0)
+			require.True(t, ok)
+			marker := &fakeCommitMarker{}
+			stats := newConsumerStats(nil)
+			logHandler := &syncCaptureHandler{}
+
+			item := newSerialItem(q)
+			item.lease = lease
+			item.marker = marker
+			item.cancelCtx = lease.ctx
+			item.retryMax = 3
+			item.retryDelay = 250 * time.Millisecond
+			item.stats = stats
+			item.log = slog.New(logHandler)
+
+			for range 2 {
+				start := time.Now()
+				require.NoError(t, item.Nack())
+				require.False(t, released(item))
+				require.Same(t, item, <-q)
+				require.Equal(t, 250*time.Millisecond, time.Since(start))
+			}
+
+			synctest.Wait()
+			require.Equal(t, uint64(2), stats.nackRequeuesTotal.Load())
+			require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
+			require.Equal(t, []string{
+				"requeuing failed kafka record after nack",
+				"requeuing failed kafka record after nack",
+			}, logHandler.messages())
+
+			require.NoError(t, item.Ack())
+			require.True(t, released(item))
+			require.Equal(t, []*kgo.Record{item.record}, marker.marked())
+		})
+	})
+
+	t.Run("fanout item retries without serial gate", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			q := make(queue)
+			stats := newConsumerStats(nil)
+			item := newItem(q)
+			item.retryMax = 1
+			item.retryDelay = 200 * time.Millisecond
+			item.stats = stats
+
+			start := time.Now()
+			require.NoError(t, item.Nack())
+			require.Same(t, item, <-q)
+			require.Equal(t, 200*time.Millisecond, time.Since(start))
+			synctest.Wait()
+			require.Equal(t, uint64(1), stats.nackRequeuesTotal.Load())
+		})
+	})
+
+	t.Run("drops after exhausting max_retries", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			q := make(queue)
+			stats := newConsumerStats(nil)
+			logHandler := &syncCaptureHandler{}
+
+			item := newSerialItem(q)
+			item.retryMax = 2
+			item.retryDelay = 5 * time.Second
+			item.stats = stats
+			item.log = slog.New(logHandler)
+
+			for range 2 {
+				start := time.Now()
+				require.NoError(t, item.Nack())
+				require.False(t, released(item))
+				require.Same(t, item, <-q)
+				require.Equal(t, 5*time.Second, time.Since(start))
+			}
+
+			require.NoError(t, item.Nack())
+			// Extra Nack calls after exhaustion must not double-count drops.
+			require.NoError(t, item.Nack())
+			synctest.Wait()
+			require.True(t, released(item))
+			select {
+			case got := <-q:
+				require.Failf(t, "unexpected retry after exhaustion", "got %#v", got)
+			case <-time.After(time.Hour):
+			}
+			require.Equal(t, uint64(2), stats.nackRequeuesTotal.Load())
+			require.Equal(t, uint64(1), stats.nackDroppedTotal.Load())
+			require.Equal(t, []string{
+				"requeuing failed kafka record after nack",
+				"requeuing failed kafka record after nack",
+				"dropping failed kafka record after exhausting nack retries",
+			}, logHandler.messages())
+		})
+	})
+
+	t.Run("explicit NackWithOptions(false) still drops immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			q := make(queue)
+			stats := newConsumerStats(nil)
+			item := newSerialItem(q)
+			item.retryMax = 3
+			item.retryDelay = 5 * time.Second
+			item.stats = stats
+
+			require.NoError(t, item.NackWithOptions(false, 0))
+			require.True(t, released(item))
+			// Duplicate Nack after NackWithOptions(false) must be ignored.
+			require.NoError(t, item.Nack())
+			select {
+			case got := <-q:
+				require.Failf(t, "unexpected retry after NackWithOptions(false)", "got %#v", got)
+			case <-time.After(time.Hour):
+			}
+			require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+			require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
+		})
+	})
+
+	t.Run("duplicate Nack after Ack and Ack during retryDelay do not requeue", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			q := make(queue)
+			stats := newConsumerStats(nil)
+			item := newSerialItem(q)
+			item.retryMax = 3
+			item.retryDelay = 5 * time.Second
+			item.stats = stats
+
+			require.NoError(t, item.Nack())
+			time.Sleep(time.Second)
+			require.NoError(t, item.Ack())
+			require.NoError(t, item.Nack())
+
+			select {
+			case got := <-q:
+				require.Failf(t, "unexpected retry after Ack", "got %#v", got)
+			case <-time.After(time.Hour):
+			}
+			require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+			require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
+		})
+	})
+
+	t.Run("Ack after drop does not commit", func(t *testing.T) {
+		leases := newPartitionLeases(t.Context())
+		leases.assign(map[string][]int32{"foo": {0}})
+		lease, ok := leases.lease("foo", 0)
+		require.True(t, ok)
+
+		marker := &fakeCommitMarker{}
+		item := newSerialItem(make(queue, 1))
+		item.lease = lease
+		item.marker = marker
+		item.cancelCtx = lease.ctx
+		item.retryMax = 3
+		item.retryDelay = 5 * time.Second
+
+		require.NoError(t, item.NackWithOptions(false, 0))
+		require.NoError(t, item.Ack())
+		require.Empty(t, marker.marked())
+
+		synctest.Test(t, func(t *testing.T) {
+			bubbleLeases := newPartitionLeases(t.Context())
+			bubbleLeases.assign(map[string][]int32{"foo": {0}})
+			bubbleLease, ok := bubbleLeases.lease("foo", 0)
+			require.True(t, ok)
+
+			bubbleMarker := &fakeCommitMarker{}
+			q := make(queue)
+			stats := newConsumerStats(nil)
+			exhausted := newSerialItem(q)
+			exhausted.lease = bubbleLease
+			exhausted.marker = bubbleMarker
+			exhausted.cancelCtx = bubbleLease.ctx
+			exhausted.retryMax = 1
+			exhausted.retryDelay = 100 * time.Millisecond
+			exhausted.stats = stats
+
+			require.NoError(t, exhausted.Nack())
+			require.Same(t, exhausted, <-q)
+			require.NoError(t, exhausted.Nack())
+			require.NoError(t, exhausted.Ack())
+			require.Equal(t, uint64(1), stats.nackDroppedTotal.Load())
+			require.Empty(t, bubbleMarker.marked())
+		})
+	})
+
+	t.Run("concurrent Nack and Ack calls produce at most one drop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			leases := newPartitionLeases(t.Context())
+			leases.assign(map[string][]int32{"foo": {0}})
+			lease, ok := leases.lease("foo", 0)
+			require.True(t, ok)
+
+			marker := &fakeCommitMarker{}
+			q := make(queue, 8)
+			stats := newConsumerStats(nil)
+			item := newSerialItem(q)
+			item.lease = lease
+			item.marker = marker
+			item.cancelCtx = lease.ctx
+			item.retryMax = 1
+			item.retryDelay = 50 * time.Millisecond
+			item.stats = stats
+
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					_ = item.Nack()
+				})
+			}
+			wg.Go(func() {
+				_ = item.Ack()
+			})
+			wg.Wait()
+
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+
+			require.True(t, released(item))
+			require.Equal(t, uint64(1), stats.nackDroppedTotal.Load()+uint64(len(marker.marked())))
+			require.Empty(t, q)
+			require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+		})
+	})
+
+	t.Run("application Requeue does not consume retry_on_fail budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			q := make(queue)
+			stats := newConsumerStats(nil)
+			item := newSerialItem(q)
+			item.retryMax = 1
+			item.retryDelay = 250 * time.Millisecond
+			item.stats = stats
+
+			require.NoError(t, item.Requeue(nil, 1))
+			require.Same(t, item, <-q)
+
+			start := time.Now()
+			require.NoError(t, item.Nack())
+			require.False(t, released(item))
+			require.Same(t, item, <-q)
+			require.Equal(t, 250*time.Millisecond, time.Since(start))
+			synctest.Wait()
+			require.Equal(t, uint64(1), stats.nackRequeuesTotal.Load())
+			require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
+
+			require.NoError(t, item.Nack())
+			require.True(t, released(item))
+			require.Equal(t, uint64(1), stats.nackDroppedTotal.Load())
+		})
+	})
+
+	t.Run("stopped pipeline returns error and opens gate without retrying", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			q := make(queue)
+			stats := newConsumerStats(nil)
+			item := newSerialItem(q)
+			item.retryMax = 3
+			item.retryDelay = 5 * time.Second
+			item.stats = stats
+			item.stopped.Store(1)
+
+			require.ErrorContains(t, item.Nack(), "the pipeline is probably stopped")
+			require.True(t, released(item))
+			select {
+			case got := <-q:
+				require.Failf(t, "unexpected retry on stopped pipeline", "got %#v", got)
+			case <-time.After(time.Hour):
+			}
+			require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+			require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
+		})
+	})
+
+	t.Run("revoked partition returns error and opens gate without retrying", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			q := make(queue)
+			stats := newConsumerStats(nil)
+			item := newSerialItem(q)
+			item.cancelCtx = ctx
+			item.retryMax = 3
+			item.retryDelay = 5 * time.Second
+			item.stats = stats
+
+			require.ErrorContains(t, item.Nack(), "the partition was revoked")
+			require.True(t, released(item))
+			select {
+			case got := <-q:
+				require.Failf(t, "unexpected retry on revoked partition", "got %#v", got)
+			case <-time.After(time.Hour):
+			}
+			require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+			require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
+		})
+	})
+}
+
+func TestStoppedPrecedenceOverRevoked(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	tests := []struct {
+		name         string
+		reply        func(*Item) error
+		retryMax     int
+		wantReleased bool
+	}{
+		{name: "ack", reply: (*Item).Ack},
+		{name: "requeue", reply: func(i *Item) error { return i.Requeue(nil, 0) }},
+		{name: "nack with requeue", reply: func(i *Item) error { return i.NackWithOptions(true, 0) }},
+		{name: "nack without requeue", reply: func(i *Item) error { return i.NackWithOptions(false, 0) }},
+		{name: "nack with retry_on_fail", reply: (*Item).Nack, retryMax: 2, wantReleased: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			item := newSerialItem(make(queue, 1))
+			item.stopped.Store(1)
+			item.cancelCtx = ctx
+			item.retryMax = tc.retryMax
+
+			require.ErrorContains(t, tc.reply(item), "the pipeline is probably stopped")
+			require.Equal(t, tc.wantReleased, released(item))
+		})
+	}
+}
+
+func TestNackWithOptionsNonPositiveDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delay int
+	}{
+		{name: "negative delay", delay: -1},
+		{name: "zero delay", delay: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q := make(queue)
+				item := newSerialItem(q)
+				start := time.Now()
+
+				require.NoError(t, item.NackWithOptions(true, tc.delay))
+				require.Same(t, item, <-q)
+				require.Equal(t, time.Duration(0), time.Since(start))
+			})
+
+			for _, staleCase := range []struct {
+				name  string
+				setup func(*Item, context.CancelFunc)
+			}{
+				{name: "revoked", setup: func(_ *Item, cancel context.CancelFunc) { cancel() }},
+				{name: "stopped", setup: func(i *Item, _ context.CancelFunc) { i.stopped.Store(1) }},
+				{name: "settled", setup: func(i *Item, _ context.CancelFunc) { i.settled.Store(true) }},
+			} {
+				t.Run("skips stale/"+staleCase.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						ctx, cancel := context.WithCancel(t.Context())
+						defer cancel()
+
+						q := make(queue)
+						item := newSerialItem(q)
+						item.cancelCtx = ctx
+						staleCase.setup(item, cancel)
+
+						item.scheduleRequeue(nil, time.Duration(tc.delay)*time.Second, false)
+						synctest.Wait()
+
+						select {
+						case got := <-q:
+							require.Failf(t, "unexpected insert for stale item", "got %#v", got)
+						case <-time.After(time.Hour):
+						}
+					})
+				})
+			}
+		})
+	}
+}
+
+func TestRequeueWithNilHeaders(t *testing.T) {
+	q := make(queue, 1)
+	item := newItem(q)
+	item.headers = nil
+
+	require.NoError(t, item.Requeue(map[string][]string{"k": {"v"}}, 0))
+	require.Same(t, item, <-q)
+	require.Equal(t, map[string][]string{"k": {"v"}}, item.headers)
 }

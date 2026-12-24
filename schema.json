@@ -172,6 +172,24 @@
                   "description": "Maximum interval without a completed consumer poll while partitions are assigned before health checks report the consumer as stalled. Disabled when unset or 0.",
                   "$ref": "https://raw.githubusercontent.com/roadrunner-server/roadrunner/refs/heads/master/schemas/config/3.0.schema.json#/definitions/Duration"
                 },
+                "retry_on_fail": {
+                  "description": "Bounded in-memory retries for protocol-level Nack failures. Disabled when unset.",
+                  "type": "object",
+                  "required": ["max_retries"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "max_retries": {
+                      "description": "Maximum number of retries after the initial failure.",
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "delay": {
+                      "description": "Delay before each retry. Minimum is 100ms.",
+                      "$ref": "https://raw.githubusercontent.com/roadrunner-server/roadrunner/refs/heads/master/schemas/config/3.0.schema.json#/definitions/Duration",
+                      "default": "5s"
+                    }
+                  }
+                },
                 "consumer_offset": {
                   "$ref": "#/definitions/Offset"
                 },
