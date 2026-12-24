@@ -164,9 +164,15 @@ func (d *Driver) groupHooks() []kgo.Opt {
 
 	return []kgo.Opt{
 		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
+			if d.leases != nil {
+				d.leases.assign(assigned)
+			}
 			d.stats.onAssigned(assigned, time.Now())
 		}),
 		kgo.OnPartitionsRevoked(func(ctx context.Context, cl *kgo.Client, revoked map[string][]int32) {
+			if d.leases != nil {
+				d.leases.revoke(revoked)
+			}
 			// Match franz-go's default revoke hook for AutoCommitMarks: flush
 			// only marked (acknowledged) offsets synchronously before rebalance.
 			// https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#Client.CommitMarkedOffsets
@@ -176,6 +182,9 @@ func (d *Driver) groupHooks() []kgo.Opt {
 			d.stats.onRemoved(revoked)
 		}),
 		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, lost map[string][]int32) {
+			if d.leases != nil {
+				d.leases.revoke(lost)
+			}
 			d.stats.onRemoved(lost)
 		}),
 	}

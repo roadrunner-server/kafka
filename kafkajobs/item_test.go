@@ -1,6 +1,7 @@
 package kafkajobs
 
 import (
+	"context"
 	"encoding/json/v2"
 	"sync/atomic"
 	"testing"
@@ -326,4 +327,51 @@ func TestFanOutItemHasNoGate(t *testing.T) {
 	require.NoError(t, item.Nack())
 	require.NoError(t, item.NackWithOptions(false, 0))
 	require.NoError(t, item.Ack())
+}
+
+func TestRevokedPartitionRejectsReplies(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	tests := []struct {
+		name  string
+		reply func(*Item) error
+	}{
+		{name: "ack", reply: (*Item).Ack},
+		{name: "requeue", reply: func(i *Item) error { return i.Requeue(nil, 0) }},
+		{name: "nack with requeue", reply: func(i *Item) error { return i.NackWithOptions(true, 0) }},
+		{name: "nack without requeue", reply: func(i *Item) error { return i.NackWithOptions(false, 0) }},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			commits := make(chan *kgo.Record, 1)
+			item := newSerialItem(commits, make(queue, 1))
+			item.cancelCtx = ctx
+
+			require.ErrorContains(t, tc.reply(item), "partition was revoked")
+			require.True(t, released(item))
+			require.Empty(t, commits)
+		})
+	}
+}
+
+func TestRetryCanceledOnPartitionRevoke(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		q := make(queue)
+		item := newItem(nil, q)
+		item.cancelCtx = ctx
+
+		require.NoError(t, item.Requeue(nil, 10))
+
+		time.Sleep(5 * time.Second)
+		cancel()
+
+		select {
+		case got := <-q:
+			require.Failf(t, "unexpected retry after revoke", "got %#v", got)
+		case <-time.After(time.Hour):
+		}
+	})
 }

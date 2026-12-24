@@ -159,8 +159,17 @@ func (d *Driver) listen() error {
 		if serial {
 			d.insertSerial(ctx, fetches)
 		} else {
-			fetches.EachRecord(func(r *kgo.Record) {
-				d.insert(fromConsumer(r, d.pq, d.recordsCh, &d.stopped))
+			fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+				partCtx, ok := d.partitionContext(ctx, p.Topic, p.Partition)
+				if !ok {
+					return
+				}
+				for _, r := range p.Records {
+					if partCtx.Err() != nil {
+						return
+					}
+					d.insert(d.newConsumerItem(partCtx, r))
+				}
 			})
 		}
 
@@ -197,15 +206,24 @@ func (d *Driver) insertSerial(ctx context.Context, fetches kgo.Fetches) {
 	var wg sync.WaitGroup
 
 	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+		partCtx, ok := d.partitionContext(ctx, p.Topic, p.Partition)
+		if !ok {
+			return
+		}
 		wg.Go(func() {
 			for _, r := range p.Records {
-				item := fromConsumer(r, d.pq, d.recordsCh, &d.stopped)
+				if partCtx.Err() != nil {
+					return
+				}
+				item := d.newConsumerItem(partCtx, r)
 				item.done = make(chan struct{})
 
 				d.insert(item)
 
 				select {
 				case <-item.done:
+				case <-partCtx.Done():
+					return
 				case <-ctx.Done():
 					return
 				}
@@ -214,6 +232,20 @@ func (d *Driver) insertSerial(ctx context.Context, fetches kgo.Fetches) {
 	})
 
 	wg.Wait()
+}
+
+func (d *Driver) partitionContext(listenerCtx context.Context, topic string, partition int32) (context.Context, bool) {
+	if d.cfg != nil && d.cfg.GroupOpts != nil && d.leases != nil {
+		return d.leases.context(topic, partition)
+	}
+
+	return listenerCtx, true
+}
+
+func (d *Driver) newConsumerItem(cancelCtx context.Context, r *kgo.Record) *Item {
+	item := fromConsumer(r, d.pq, d.recordsCh, &d.stopped)
+	item.cancelCtx = cancelCtx
+	return item
 }
 
 func fromConsumer(msg *kgo.Record, pq jobs.Queue, commCh chan *kgo.Record, stopped *atomic.Uint64) *Item {

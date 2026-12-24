@@ -1,6 +1,7 @@
 package kafkajobs
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"maps"
@@ -34,6 +35,7 @@ type Item struct {
 	// kafka related fields
 	// private (used to commit messages)
 	stopped   *atomic.Uint64
+	cancelCtx context.Context
 	commitsCh chan *kgo.Record
 	pq        jobs.Queue
 	record    *kgo.Record
@@ -123,8 +125,11 @@ func (i *Item) Context() ([]byte, error) {
 func (i *Item) Ack() error {
 	// check if we have jobs in worker, but the consumer was already stopped
 	// TODO: should not be needed after logic update
-	if i.stopped.Load() == 1 {
-		return errors.Str("failed to acknowledge the JOB, the pipeline is probably stopped")
+	if err := i.stateErr("acknowledge"); err != nil {
+		if i.stopped == nil || i.stopped.Load() != 1 {
+			i.release()
+		}
+		return err
 	}
 	select {
 	case i.commitsCh <- i.record:
@@ -143,8 +148,11 @@ func (i *Item) Nack() error {
 }
 
 func (i *Item) NackWithOptions(requeue bool, delay int) error {
-	if i.stopped.Load() == 1 {
-		return errors.Str("failed to NackWithOptions the JOB, the pipeline is probably stopped")
+	if err := i.stateErr("NackWithOptions"); err != nil {
+		if i.stopped == nil || i.stopped.Load() != 1 {
+			i.release()
+		}
+		return err
 	}
 
 	if requeue {
@@ -161,24 +169,64 @@ func (i *Item) NackWithOptions(requeue bool, delay int) error {
 // every consumer group of that topic. The serial gate stays closed, so the
 // retry is the next record of its partition.
 func (i *Item) Requeue(headers map[string][]string, delay int) error {
+	return i.requeueAfter(headers, time.Duration(delay)*time.Second)
+}
+
+func (i *Item) requeueAfter(headers map[string][]string, delay time.Duration) error {
 	// check if we have jobs in worker, but the consumer was already stopped
 	// TODO: should not be needed after logic update
-	if i.stopped.Load() == 1 {
-		return errors.Str("failed to requeue the JOB, the pipeline is probably stopped")
+	if err := i.stateErr("requeue"); err != nil {
+		if i.stopped == nil || i.stopped.Load() != 1 {
+			i.release()
+		}
+		return err
 	}
 
-	maps.Copy(i.headers, headers)
+	if len(headers) > 0 {
+		maps.Copy(i.headers, headers)
+	}
 
-	// Insert blocks while the queue is full, so it must not run on the jobs poller goroutine
-	time.AfterFunc(time.Duration(delay)*time.Second, func() {
-		if i.stopped.Load() == 1 {
+	// Insert blocks while the queue is full, so it must not run on the jobs poller goroutine.
+	go func() {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+
+			var cancelDone <-chan struct{}
+			if i.cancelCtx != nil {
+				cancelDone = i.cancelCtx.Done()
+			}
+
+			select {
+			case <-timer.C:
+			case <-cancelDone:
+				return
+			}
+		}
+
+		if i.stale() {
 			return
 		}
 
 		i.pq.Insert(i)
-	})
+	}()
 
 	return nil
+}
+
+func (i *Item) stateErr(action string) error {
+	if i.stopped != nil && i.stopped.Load() == 1 {
+		return errors.Errorf("failed to %s the JOB, the pipeline is probably stopped", action)
+	}
+	if i.cancelCtx != nil && i.cancelCtx.Err() != nil {
+		return errors.Errorf("failed to %s the JOB, the partition was revoked", action)
+	}
+
+	return nil
+}
+
+func (i *Item) stale() bool {
+	return (i.stopped != nil && i.stopped.Load() == 1) || (i.cancelCtx != nil && i.cancelCtx.Err() != nil)
 }
 
 // Respond is not used and presented to satisfy the Job interface

@@ -47,6 +47,9 @@ type Driver struct {
 	// kafka config
 	kafkaClient    *kgo.Client
 	kafkaCancelCtx context.CancelFunc
+	driverCtx      context.Context
+	driverCancel   context.CancelFunc
+	leases         *partitionLeases
 	recordsCh      chan *kgo.Record
 	stats          *consumerStats
 
@@ -106,6 +109,7 @@ func FromConfig(_ context.Context, tracer *sdktrace.TracerProvider, configKey st
 	// PARSE CONFIGURATION END -------
 
 	eventBus, _ := events.NewEventBus()
+	driverCtx, driverCancel := context.WithCancel(context.Background())
 
 	jb := &Driver{
 		tracer: tp,
@@ -116,19 +120,24 @@ func FromConfig(_ context.Context, tracer *sdktrace.TracerProvider, configKey st
 		// events
 		eventBus: eventBus,
 
-		recordsCh: make(chan *kgo.Record, 100),
-		stats:     newConsumerStats(&conf),
-		cfg:       &conf,
+		driverCtx:    driverCtx,
+		driverCancel: driverCancel,
+		leases:       newPartitionLeases(driverCtx),
+		recordsCh:    make(chan *kgo.Record, 100),
+		stats:        newConsumerStats(&conf),
+		cfg:          &conf,
 	}
 
 	opts = append(opts, jb.groupHooks()...)
 	jb.kafkaClient, err = kgo.NewClient(opts...)
 	if err != nil {
+		jb.driverCancel()
 		return nil, errors.E(op, err)
 	}
 
 	err = jb.ping(jb.kafkaClient, pipeline)
 	if err != nil {
+		jb.driverCancel()
 		return nil, err
 	}
 
@@ -216,6 +225,7 @@ func FromPipeline(_ context.Context, tracer *sdktrace.TracerProvider, pipeline j
 	}
 
 	eventBus, _ := events.NewEventBus()
+	driverCtx, driverCancel := context.WithCancel(context.Background())
 
 	jb := &Driver{
 		tracer: tp,
@@ -226,19 +236,24 @@ func FromPipeline(_ context.Context, tracer *sdktrace.TracerProvider, pipeline j
 		// events
 		eventBus: eventBus,
 
-		recordsCh: make(chan *kgo.Record, 100),
-		stats:     newConsumerStats(&conf),
-		cfg:       &conf,
+		driverCtx:    driverCtx,
+		driverCancel: driverCancel,
+		leases:       newPartitionLeases(driverCtx),
+		recordsCh:    make(chan *kgo.Record, 100),
+		stats:        newConsumerStats(&conf),
+		cfg:          &conf,
 	}
 
 	opts = append(opts, jb.groupHooks()...)
 	jb.kafkaClient, err = kgo.NewClient(opts...)
 	if err != nil {
+		jb.driverCancel()
 		return nil, errors.E(op, err)
 	}
 
 	err = jb.ping(jb.kafkaClient, pipeline)
 	if err != nil {
+		jb.driverCancel()
 		return nil, err
 	}
 
@@ -408,6 +423,13 @@ func (d *Driver) Stop(ctx context.Context) error {
 	d.mu.Lock()
 	// set the stopped state
 	d.stopped.Store(1)
+
+	if d.driverCancel != nil {
+		d.driverCancel()
+	}
+	if d.leases != nil {
+		d.leases.closeAll()
+	}
 
 	defer func() {
 		close(d.recordsCh)
