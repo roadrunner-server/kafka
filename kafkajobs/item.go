@@ -37,10 +37,8 @@ type Item struct {
 	// private (used to commit messages)
 	stopped     *atomic.Uint64
 	cancelCtx   context.Context
-	leases      *partitionLeases
 	lease       *partitionLease
 	marker      commitMarker
-	commitsCh   chan *kgo.Record
 	pq          jobs.Queue
 	record      *kgo.Record
 	retryMax    int
@@ -136,37 +134,27 @@ type contextInserter interface {
 	InsertContext(context.Context, jobs.Job) error
 }
 
+func insertItem(pq jobs.Queue, item *Item) bool {
+	if inserter, ok := pq.(contextInserter); ok && item.cancelCtx != nil {
+		return inserter.InsertContext(item.cancelCtx, item) == nil
+	}
+	pq.Insert(item)
+	return true
+}
+
 func (i *Item) Ack() error {
-	if i.stopped != nil && i.stopped.Load() == 1 {
-		return errors.Str("failed to acknowledge the JOB, the pipeline is probably stopped")
-	}
-
-	if i.leases != nil && i.lease != nil {
-		if !i.leases.markCommit(i.lease, i.marker, i.record) {
-			if i.stopped != nil && i.stopped.Load() == 1 {
-				return errors.Str("failed to acknowledge the JOB, the pipeline is probably stopped")
-			}
-			i.release()
-			return errors.Str("failed to acknowledge the JOB, the partition was revoked")
-		}
-		i.settled.Store(true)
-		i.release()
-		return nil
-	}
-
-	// check if we have jobs in worker, but the consumer was already stopped
-	// TODO: should not be needed after logic update
 	if err := i.checkActive("acknowledge"); err != nil {
 		return err
 	}
-	select {
-	case i.commitsCh <- i.record:
-		i.settled.Store(true)
-		i.release()
+	if !i.settled.CompareAndSwap(false, true) {
 		return nil
-	default:
-		return errors.Str("failed to acknowledge the JOB, the pipeline is probably stopped")
 	}
+	if i.lease != nil && !i.lease.markCommit(i.marker, i.record) {
+		return i.inactiveError("acknowledge")
+	}
+
+	i.release()
+	return nil
 }
 
 // Nack skips the record by default. When retry_on_fail is configured, Nack
@@ -263,54 +251,67 @@ func (i *Item) scheduleRequeue(headers map[string][]string, delay time.Duration,
 
 	// Insert blocks while the queue is full, so it must not run on the jobs poller goroutine.
 	go func() {
-		if delay > 0 {
-			timer := time.NewTimer(delay)
-			defer timer.Stop()
-
-			var cancelDone <-chan struct{}
-			if i.cancelCtx != nil {
-				cancelDone = i.cancelCtx.Done()
-			}
-
-			select {
-			case <-timer.C:
-			case <-cancelDone:
-				return
-			}
-		}
-
-		if i.stale() {
+		if !i.waitRetryDelay(delay) || i.stale() {
 			return
 		}
-
-		if inserter, ok := i.pq.(contextInserter); ok && i.cancelCtx != nil {
-			if err := inserter.InsertContext(i.cancelCtx, i); err != nil {
-				return
-			}
-		} else {
-			i.pq.Insert(i)
+		if !insertItem(i.pq, i) {
+			return
 		}
-
 		if countNackRequeue && i.stats != nil {
 			i.stats.nackRequeuesTotal.Add(1)
 		}
 	}()
 }
 
-func (i *Item) checkActive(action string) error {
-	if i.stopped != nil && i.stopped.Load() == 1 {
-		return errors.Errorf("failed to %s the JOB, the pipeline is probably stopped", action)
-	}
-	if i.cancelCtx != nil && i.cancelCtx.Err() != nil {
-		i.release()
-		return errors.Errorf("failed to %s the JOB, the partition was revoked", action)
+func (i *Item) waitRetryDelay(delay time.Duration) bool {
+	if delay <= 0 {
+		return true
 	}
 
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	var cancelDone <-chan struct{}
+	if i.cancelCtx != nil {
+		cancelDone = i.cancelCtx.Done()
+	}
+
+	select {
+	case <-timer.C:
+		return true
+	case <-cancelDone:
+		return false
+	}
+}
+
+func (i *Item) isStopped() bool {
+	return i.stopped != nil && i.stopped.Load() == 1
+}
+
+func (i *Item) isRevoked() bool {
+	if i.cancelCtx != nil && i.cancelCtx.Err() != nil {
+		return true
+	}
+	return i.lease != nil && i.lease.ctx.Err() != nil
+}
+
+func (i *Item) inactiveError(action string) error {
+	if i.isStopped() {
+		return errors.Errorf("failed to %s the JOB, the pipeline is probably stopped", action)
+	}
+	i.release()
+	return errors.Errorf("failed to %s the JOB, the partition was revoked", action)
+}
+
+func (i *Item) checkActive(action string) error {
+	if i.isStopped() || i.isRevoked() {
+		return i.inactiveError(action)
+	}
 	return nil
 }
 
 func (i *Item) stale() bool {
-	return i.settled.Load() || (i.stopped != nil && i.stopped.Load() == 1) || (i.cancelCtx != nil && i.cancelCtx.Err() != nil)
+	return i.settled.Load() || i.isStopped() || i.isRevoked()
 }
 
 // Respond is not used and presented to satisfy the Job interface

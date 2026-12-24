@@ -217,6 +217,8 @@ func (d *Driver) captureFetchBatch(listenerCtx context.Context, fetches kgo.Fetc
 func (d *Driver) insert(item *Item) {
 	ctx := d.prop.Extract(context.Background(), headerCarrier(item.headers))
 	ctx, span := d.tracer.Tracer(tracerName).Start(ctx, "kafka_listener")
+	defer span.End()
+
 	if span.IsRecording() {
 		if item.headers == nil {
 			item.headers = make(map[string][]string, 2)
@@ -224,23 +226,17 @@ func (d *Driver) insert(item *Item) {
 		d.prop.Inject(ctx, headerCarrier(item.headers))
 	}
 
-	if inserter, ok := d.pq.(contextInserter); ok && item.cancelCtx != nil {
-		if err := inserter.InsertContext(item.cancelCtx, item); err != nil {
-			span.End()
-			return
-		}
-	} else {
-		d.pq.Insert(item)
-	}
-
-	span.End()
+	insertItem(d.pq, item)
 }
 
 func (d *Driver) insertFanOut(ctx context.Context, batch []fetchedPartition) {
 	for _, p := range batch {
 		for _, r := range p.records {
-			if p.cancelCtx.Err() != nil || ctx.Err() != nil {
+			if ctx.Err() != nil {
 				return
+			}
+			if p.cancelCtx.Err() != nil {
+				break
 			}
 			d.insert(d.newConsumerItem(p.cancelCtx, p.lease, r))
 		}
@@ -282,12 +278,11 @@ func (d *Driver) insertSerial(ctx context.Context, batch []fetchedPartition) {
 }
 
 func (d *Driver) newConsumerItem(cancelCtx context.Context, lease *partitionLease, r *kgo.Record) *Item {
-	item := fromConsumer(r, d.pq, d.recordsCh, &d.stopped)
+	item := fromConsumer(r, d.pq, &d.stopped)
 	item.cancelCtx = cancelCtx
 	item.stats = d.stats
 	item.log = d.log
 	if lease != nil {
-		item.leases = d.leases
 		item.lease = lease
 		if d.kafkaClient != nil {
 			item.marker = d.kafkaClient
@@ -300,7 +295,7 @@ func (d *Driver) newConsumerItem(cancelCtx context.Context, lease *partitionLeas
 	return item
 }
 
-func fromConsumer(msg *kgo.Record, pq jobs.Queue, commCh chan *kgo.Record, stopped *atomic.Uint64) *Item {
+func fromConsumer(msg *kgo.Record, pq jobs.Queue, stopped *atomic.Uint64) *Item {
 	/*
 		RRJob      string = "rr_job"
 		RRHeaders  string = "rr_headers"
@@ -346,10 +341,9 @@ func fromConsumer(msg *kgo.Record, pq jobs.Queue, commCh chan *kgo.Record, stopp
 		Payload: msg.Value,
 		headers: headers,
 
-		stopped:   stopped,
-		pq:        pq,
-		commitsCh: commCh,
-		record:    msg,
+		stopped: stopped,
+		pq:      pq,
+		record:  msg,
 
 		Options: &Options{
 			Priority: rrpriority,

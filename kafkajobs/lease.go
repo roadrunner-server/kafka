@@ -12,6 +12,7 @@ type commitMarker interface {
 }
 
 type partitionLease struct {
+	mu     *sync.RWMutex
 	ctx    context.Context
 	cancel context.CancelFunc
 }
@@ -45,7 +46,7 @@ func (l *partitionLeases) assign(assigned map[string][]int32) {
 				prev.cancel()
 			}
 			ctx, cancel := context.WithCancel(l.parent)
-			l.leases[key] = &partitionLease{ctx: ctx, cancel: cancel}
+			l.leases[key] = &partitionLease{mu: &l.mu, ctx: ctx, cancel: cancel}
 		}
 	}
 }
@@ -73,23 +74,14 @@ func (l *partitionLeases) lease(topic string, partition int32) (*partitionLease,
 	return lease, exists
 }
 
-func (l *partitionLeases) context(topic string, partition int32) (context.Context, bool) {
-	lease, exists := l.lease(topic, partition)
-	if !exists {
-		return nil, false
-	}
+// markCommit checks lease validity and marks rec under the owner RLock so
+// revoke waits for accepted marks before CommitMarkedOffsets runs, and
+// rejects stale marks after revocation.
+func (p *partitionLease) markCommit(marker commitMarker, rec *kgo.Record) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 
-	return lease.ctx, true
-}
-
-// markCommit checks lease validity and marks rec under RLock so revoke waits
-// for accepted marks before CommitMarkedOffsets runs, and rejects stale marks
-// after revocation.
-func (l *partitionLeases) markCommit(lease *partitionLease, marker commitMarker, rec *kgo.Record) bool {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-
-	if lease.ctx.Err() != nil {
+	if p.ctx.Err() != nil {
 		return false
 	}
 	if marker != nil {

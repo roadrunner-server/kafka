@@ -48,7 +48,6 @@ type Driver struct {
 	kafkaClient    *kgo.Client
 	kafkaCancelCtx context.CancelFunc
 	leases         *partitionLeases
-	recordsCh      chan *kgo.Record
 	stats          *consumerStats
 
 	listeners atomic.Uint32
@@ -197,10 +196,9 @@ func newDriver(op errors.Op, tp trace.TracerProvider, prop propagation.TextMapPr
 		log:       log,
 		pq:        pq,
 		eventBus:  eventBus,
-		leases:    newPartitionLeases(context.Background()),
-		recordsCh: make(chan *kgo.Record, 100),
-		stats:     newConsumerStats(conf),
-		cfg:       conf,
+		leases:   newPartitionLeases(context.Background()),
+		stats:    newConsumerStats(conf),
+		cfg:      conf,
 	}
 
 	opts = append(opts, jb.groupHooks()...)
@@ -218,8 +216,6 @@ func newDriver(op errors.Op, tp trace.TracerProvider, prop propagation.TextMapPr
 	}
 
 	jb.pipeline.Store(&pipeline)
-
-	go jb.recordsHandler()
 
 	return jb, nil
 }
@@ -389,7 +385,6 @@ func (d *Driver) Stop(ctx context.Context) error {
 	}
 
 	defer func() {
-		close(d.recordsCh)
 		d.mu.Unlock()
 		span.End()
 	}()
@@ -498,15 +493,6 @@ func topics(cfg *config) string {
 	}
 
 	return "NO TOPICS"
-}
-
-func (d *Driver) recordsHandler() {
-	for rec := range d.recordsCh {
-		if d.cfg.GroupOpts != nil {
-			d.kafkaClient.MarkCommitRecords(rec)
-			continue
-		}
-	}
 }
 
 func (d *Driver) ping(client *kgo.Client, pipe jobs.Pipeline) error {

@@ -22,30 +22,33 @@ func TestPartitionLeases(t *testing.T) {
 		leases := newPartitionLeases(parent)
 		leases.assign(map[string][]int32{"a": {0, 1}, "b": {0}})
 
-		ctxA0, ok := leases.context("a", 0)
+		leaseA0, ok := leases.lease("a", 0)
 		require.True(t, ok)
+		ctxA0 := leaseA0.ctx
 		require.NoError(t, ctxA0.Err())
 
-		ctxA1, ok := leases.context("a", 1)
+		leaseA1, ok := leases.lease("a", 1)
 		require.True(t, ok)
+		ctxA1 := leaseA1.ctx
 		require.NoError(t, ctxA1.Err())
 
-		ctxB0, ok := leases.context("b", 0)
+		leaseB0, ok := leases.lease("b", 0)
 		require.True(t, ok)
+		ctxB0 := leaseB0.ctx
 		require.NoError(t, ctxB0.Err())
 
 		// Re-assigning a partition cancels the previous lease context.
 		leases.assign(map[string][]int32{"a": {0}})
 		require.ErrorIs(t, ctxA0.Err(), context.Canceled)
 
-		newCtxA0, ok := leases.context("a", 0)
+		newLeaseA0, ok := leases.lease("a", 0)
 		require.True(t, ok)
-		require.NoError(t, newCtxA0.Err())
+		require.NoError(t, newLeaseA0.ctx.Err())
 
 		// Revoking cancels and removes only the specified partitions.
 		leases.revoke(map[string][]int32{"a": {0}})
-		require.ErrorIs(t, newCtxA0.Err(), context.Canceled)
-		_, ok = leases.context("a", 0)
+		require.ErrorIs(t, newLeaseA0.ctx.Err(), context.Canceled)
+		_, ok = leases.lease("a", 0)
 		require.False(t, ok)
 		require.NoError(t, ctxA1.Err())
 		require.NoError(t, ctxB0.Err())
@@ -54,9 +57,9 @@ func TestPartitionLeases(t *testing.T) {
 		leases.closeAll()
 		require.ErrorIs(t, ctxA1.Err(), context.Canceled)
 		require.ErrorIs(t, ctxB0.Err(), context.Canceled)
-		_, ok = leases.context("a", 1)
+		_, ok = leases.lease("a", 1)
 		require.False(t, ok)
-		_, ok = leases.context("b", 0)
+		_, ok = leases.lease("b", 0)
 		require.False(t, ok)
 	})
 
@@ -65,19 +68,18 @@ func TestPartitionLeases(t *testing.T) {
 		leases := newPartitionLeases(parent)
 		leases.assign(map[string][]int32{"a": {0}})
 
-		ctxA0, ok := leases.context("a", 0)
+		leaseA0, ok := leases.lease("a", 0)
 		require.True(t, ok)
-		require.NoError(t, ctxA0.Err())
+		require.NoError(t, leaseA0.ctx.Err())
 
 		cancelParent()
-		require.ErrorIs(t, ctxA0.Err(), context.Canceled)
+		require.ErrorIs(t, leaseA0.ctx.Err(), context.Canceled)
 	})
 }
 
 func TestInsertSerialStopsOnPartitionRevoke(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q := make(queue)
-		recordsCh := make(chan *kgo.Record, 4)
 		leases := newPartitionLeases(t.Context())
 		leases.assign(map[string][]int32{"t": {0}})
 
@@ -89,12 +91,11 @@ func TestInsertSerialStopsOnPartitionRevoke(t *testing.T) {
 				},
 				GroupOpts: &GroupOptions{GroupID: "g1"},
 			},
-			pq:        q,
-			recordsCh: recordsCh,
-			tracer:    noop.NewTracerProvider(),
-			prop:      propagation.NewCompositeTextMapPropagator(),
-			leases:    leases,
-			stats:     newConsumerStats(nil),
+			pq:     q,
+			tracer: noop.NewTracerProvider(),
+			prop:   propagation.NewCompositeTextMapPropagator(),
+			leases: leases,
+			stats:  newConsumerStats(nil),
 		}
 
 		fetches := kgo.Fetches{{
@@ -140,7 +141,6 @@ func TestInsertSerialStopsOnPartitionRevoke(t *testing.T) {
 		case <-time.After(time.Hour):
 		}
 		require.ErrorContains(t, rec0.Ack(), "partition was revoked")
-		require.Empty(t, recordsCh)
 	})
 }
 
@@ -162,10 +162,12 @@ func TestRevokeDoesNotDeadlockWithDriverMutex(t *testing.T) {
 	d.kafkaClient = cl
 
 	d.onPartitionsAssigned(t.Context(), cl, map[string][]int32{"t": {0, 1}})
-	ctx0, ok := d.leases.context("t", 0)
+	lease0, ok := d.leases.lease("t", 0)
 	require.True(t, ok)
-	ctx1, ok := d.leases.context("t", 1)
+	ctx0 := lease0.ctx
+	lease1, ok := d.leases.lease("t", 1)
 	require.True(t, ok)
+	ctx1 := lease1.ctx
 
 	d.mu.Lock()
 	done := make(chan struct{})
@@ -182,7 +184,7 @@ func TestRevokeDoesNotDeadlockWithDriverMutex(t *testing.T) {
 	d.mu.Unlock()
 
 	require.ErrorIs(t, ctx0.Err(), context.Canceled)
-	_, ok = d.leases.context("t", 0)
+	_, ok = d.leases.lease("t", 0)
 	require.False(t, ok)
 	require.NoError(t, ctx1.Err())
 
@@ -193,7 +195,7 @@ func TestRevokeDoesNotDeadlockWithDriverMutex(t *testing.T) {
 	// OnPartitionsLost cancels leases and removes assigned partition stats.
 	d.onPartitionsLost(t.Context(), cl, map[string][]int32{"t": {1}})
 	require.ErrorIs(t, ctx1.Err(), context.Canceled)
-	_, ok = d.leases.context("t", 1)
+	_, ok = d.leases.lease("t", 1)
 	require.False(t, ok)
 
 	snap, hasSnap = d.Snapshot()
@@ -202,11 +204,12 @@ func TestRevokeDoesNotDeadlockWithDriverMutex(t *testing.T) {
 
 	// Driver.Stop closes any remaining active leases.
 	d.onPartitionsAssigned(t.Context(), cl, map[string][]int32{"t": {2}})
-	ctx2, ok := d.leases.context("t", 2)
+	lease2, ok := d.leases.lease("t", 2)
 	require.True(t, ok)
+	ctx2 := lease2.ctx
 	require.NoError(t, d.Stop(t.Context()))
 	require.ErrorIs(t, ctx2.Err(), context.Canceled)
-	_, ok = d.leases.context("t", 2)
+	_, ok = d.leases.lease("t", 2)
 	require.False(t, ok)
 }
 
@@ -238,8 +241,7 @@ func TestAckRevokeAndReassignNoStaleCommit(t *testing.T) {
 	require.True(t, ok)
 
 	rec1 := &kgo.Record{Topic: "t", Partition: 0, Offset: 10}
-	item1 := newSerialItem(nil, make(queue, 1))
-	item1.leases = leases
+	item1 := newSerialItem(make(queue, 1))
 	item1.lease = lease1
 	item1.marker = marker
 	item1.record = rec1
@@ -256,8 +258,7 @@ func TestAckRevokeAndReassignNoStaleCommit(t *testing.T) {
 	require.Empty(t, marker.marked())
 
 	rec2 := &kgo.Record{Topic: "t", Partition: 0, Offset: 2}
-	item2 := newSerialItem(nil, make(queue, 1))
-	item2.leases = leases
+	item2 := newSerialItem(make(queue, 1))
 	item2.lease = lease2
 	item2.marker = marker
 	item2.record = rec2
@@ -273,8 +274,7 @@ func TestAckRevokeAndReassignNoStaleCommit(t *testing.T) {
 	require.True(t, ok)
 
 	rec3 := &kgo.Record{Topic: "t", Partition: 1, Offset: 7}
-	item3 := newSerialItem(nil, make(queue, 1))
-	item3.leases = leases
+	item3 := newSerialItem(make(queue, 1))
 	item3.lease = lease3
 	item3.marker = marker
 	item3.record = rec3

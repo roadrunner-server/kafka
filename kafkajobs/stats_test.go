@@ -92,11 +92,10 @@ func (h *syncCaptureHandler) messages() []string {
 
 func newTestDriver(pipeName string, cfg *config) *Driver {
 	d := &Driver{
-		log:       slog.New(slog.DiscardHandler),
-		tracer:    sdktrace.NewTracerProvider(),
-		cfg:       cfg,
-		recordsCh: make(chan *kgo.Record, 10),
-		stats:     newConsumerStats(cfg),
+		log:    slog.New(slog.DiscardHandler),
+		tracer: sdktrace.NewTracerProvider(),
+		cfg:    cfg,
+		stats:  newConsumerStats(cfg),
 	}
 	var pipe jobs.Pipeline = testPipeline{"name": pipeName, "driver": pluginName, "priority": int64(10)}
 	d.pipeline.Store(&pipe)
