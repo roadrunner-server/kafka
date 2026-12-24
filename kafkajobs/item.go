@@ -159,7 +159,7 @@ func (i *Item) Nack() error {
 	attempt := i.nackRetries.Add(1)
 	if attempt <= int64(i.retryMax) {
 		if i.stats != nil {
-			i.stats.recordNackRequeue()
+			i.stats.nackRequeuesTotal.Add(1)
 		}
 		if i.log != nil {
 			i.log.Warn("requeuing failed kafka record after nack",
@@ -176,7 +176,7 @@ func (i *Item) Nack() error {
 	}
 
 	if i.stats != nil {
-		i.stats.recordNackDropped()
+		i.stats.nackDroppedTotal.Add(1)
 	}
 	if i.log != nil {
 		i.log.Error("dropping failed kafka record after exhausting nack retries",

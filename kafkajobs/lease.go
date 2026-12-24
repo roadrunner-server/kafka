@@ -15,12 +15,15 @@ type partitionLease struct {
 type partitionLeases struct {
 	mu     sync.RWMutex
 	parent context.Context
+	cancel context.CancelFunc
 	leases map[partitionKey]*partitionLease
 }
 
 func newPartitionLeases(parent context.Context) *partitionLeases {
+	ctx, cancel := context.WithCancel(parent)
 	return &partitionLeases{
-		parent: parent,
+		parent: ctx,
+		cancel: cancel,
 		leases: make(map[partitionKey]*partitionLease),
 	}
 }
@@ -72,6 +75,7 @@ func (l *partitionLeases) closeAll() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	l.cancel()
 	for _, lease := range l.leases {
 		lease.cancel()
 	}

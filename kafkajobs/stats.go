@@ -162,12 +162,25 @@ func (s *consumerStats) recordPollProgress(now time.Time) {
 	s.mu.Unlock()
 }
 
-func (s *consumerStats) recordNackRequeue() {
-	s.nackRequeuesTotal.Add(1)
+func (d *Driver) onPartitionsAssigned(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
+	d.leases.assign(assigned)
+	d.stats.onAssigned(assigned, time.Now())
 }
 
-func (s *consumerStats) recordNackDropped() {
-	s.nackDroppedTotal.Add(1)
+func (d *Driver) onPartitionsRevoked(ctx context.Context, cl *kgo.Client, revoked map[string][]int32) {
+	d.leases.revoke(revoked)
+	// Match franz-go's default revoke hook for AutoCommitMarks: flush
+	// only marked (acknowledged) offsets synchronously before rebalance.
+	// https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#Client.CommitMarkedOffsets
+	if err := cl.CommitMarkedOffsets(ctx); err != nil {
+		d.log.Warn("failed to commit marked offsets on partition revoke", "error", err)
+	}
+	d.stats.onRemoved(revoked)
+}
+
+func (d *Driver) onPartitionsLost(_ context.Context, _ *kgo.Client, lost map[string][]int32) {
+	d.leases.revoke(lost)
+	d.stats.onRemoved(lost)
 }
 
 func (d *Driver) groupHooks() []kgo.Opt {
@@ -176,30 +189,9 @@ func (d *Driver) groupHooks() []kgo.Opt {
 	}
 
 	return []kgo.Opt{
-		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
-			if d.leases != nil {
-				d.leases.assign(assigned)
-			}
-			d.stats.onAssigned(assigned, time.Now())
-		}),
-		kgo.OnPartitionsRevoked(func(ctx context.Context, cl *kgo.Client, revoked map[string][]int32) {
-			if d.leases != nil {
-				d.leases.revoke(revoked)
-			}
-			// Match franz-go's default revoke hook for AutoCommitMarks: flush
-			// only marked (acknowledged) offsets synchronously before rebalance.
-			// https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#Client.CommitMarkedOffsets
-			if err := cl.CommitMarkedOffsets(ctx); err != nil {
-				d.log.Warn("failed to commit marked offsets on partition revoke", "error", err)
-			}
-			d.stats.onRemoved(revoked)
-		}),
-		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, lost map[string][]int32) {
-			if d.leases != nil {
-				d.leases.revoke(lost)
-			}
-			d.stats.onRemoved(lost)
-		}),
+		kgo.OnPartitionsAssigned(d.onPartitionsAssigned),
+		kgo.OnPartitionsRevoked(d.onPartitionsRevoked),
+		kgo.OnPartitionsLost(d.onPartitionsLost),
 	}
 }
 

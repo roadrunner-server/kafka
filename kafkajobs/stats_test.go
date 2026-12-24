@@ -230,9 +230,9 @@ func TestConsumerSnapshotPartitions(t *testing.T) {
 		require.Equal(t, uint64(0), snap.NackDroppedTotal)
 		require.InDelta(t, float64(t0.Add(time.Second).UnixNano())/1e9, snap.LastPollTimestamp, 1e-6)
 
-		d.stats.recordNackRequeue()
-		d.stats.recordNackRequeue()
-		d.stats.recordNackDropped()
+		d.stats.nackRequeuesTotal.Add(1)
+		d.stats.nackRequeuesTotal.Add(1)
+		d.stats.nackDroppedTotal.Add(1)
 
 		snap, ok = d.Snapshot()
 		require.True(t, ok)
