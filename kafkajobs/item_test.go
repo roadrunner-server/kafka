@@ -341,14 +341,11 @@ func TestRevokedPartitionRejectsReplies(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			marker := &fakeCommitMarker{}
 			item := newSerialItem(make(queue, 1))
 			item.cancelCtx = ctx
-			item.marker = marker
 
 			require.ErrorContains(t, tc.reply(item), "partition was revoked")
 			require.True(t, released(item))
-			require.Empty(t, marker.marked())
 		})
 	}
 

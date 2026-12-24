@@ -191,11 +191,11 @@ func newDriver(op errors.Op, tp trace.TracerProvider, prop propagation.TextMapPr
 	eventBus, _ := events.NewEventBus()
 
 	jb := &Driver{
-		tracer:    tp,
-		prop:      prop,
-		log:       log,
-		pq:        pq,
-		eventBus:  eventBus,
+		tracer:   tp,
+		prop:     prop,
+		log:      log,
+		pq:       pq,
+		eventBus: eventBus,
 		leases:   newPartitionLeases(context.Background()),
 		stats:    newConsumerStats(conf),
 		cfg:      conf,

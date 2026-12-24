@@ -359,6 +359,7 @@ func TestAckRevokeAndReassignNoStaleCommit(t *testing.T) {
 		}
 
 		require.ErrorIs(t, lease3.ctx.Err(), context.Canceled)
+		require.False(t, lease3.markCommit(&blocker.fakeCommitMarker, &kgo.Record{Topic: "t", Partition: 1, Offset: 8}))
 		require.Equal(t, []*kgo.Record{rec3}, blocker.marked())
 
 		staleItem := newSerialItem(make(queue, 1))

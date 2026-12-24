@@ -264,6 +264,12 @@ func TestRetryOnFailConfig(t *testing.T) {
 			noWarn:    true,
 		},
 		{
+			name:      "Serial budget exceeding non-multiple max_poll_interval logs warning",
+			consumer:  &ConsumerOpts{Topics: []string{"foo"}, PipeliningStrategy: SerialPipelining, MaxPollInterval: 16 * time.Second, RetryOnFail: &RetryOnFail{MaxRetries: 4, Delay: 5 * time.Second}},
+			wantDelay: 5 * time.Second,
+			wantWarn:  "max_poll_interval",
+		},
+		{
 			name:      "Serial huge max_retries does not overflow max_poll_interval check",
 			consumer:  &ConsumerOpts{Topics: []string{"foo"}, PipeliningStrategy: SerialPipelining, MaxPollInterval: 15 * time.Second, RetryOnFail: &RetryOnFail{MaxRetries: math.MaxInt, Delay: 5 * time.Second}},
 			wantDelay: 5 * time.Second,

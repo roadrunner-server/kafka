@@ -289,10 +289,7 @@ func (i *Item) isStopped() bool {
 }
 
 func (i *Item) isRevoked() bool {
-	if i.cancelCtx != nil && i.cancelCtx.Err() != nil {
-		return true
-	}
-	return i.lease != nil && i.lease.ctx.Err() != nil
+	return i.cancelCtx != nil && i.cancelCtx.Err() != nil
 }
 
 func (i *Item) inactiveError(action string) error {
