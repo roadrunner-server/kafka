@@ -226,7 +226,18 @@ func TestConsumerSnapshotPartitions(t *testing.T) {
 		require.Equal(t, "orders", snap.Pipeline)
 		require.Equal(t, 3, snap.AssignedPartitions)
 		require.Equal(t, uint64(1), snap.PollsTotal)
+		require.Equal(t, uint64(0), snap.NackRequeuesTotal)
+		require.Equal(t, uint64(0), snap.NackDroppedTotal)
 		require.InDelta(t, float64(t0.Add(time.Second).UnixNano())/1e9, snap.LastPollTimestamp, 1e-6)
+
+		d.stats.recordNackRequeue()
+		d.stats.recordNackRequeue()
+		d.stats.recordNackDropped()
+
+		snap, ok = d.Snapshot()
+		require.True(t, ok)
+		require.Equal(t, uint64(2), snap.NackRequeuesTotal)
+		require.Equal(t, uint64(1), snap.NackDroppedTotal)
 		require.Equal(t, []PartitionProgress{
 			{Topic: "a", Partition: 0, HasOffset: true, Offset: 14, HasHighWatermark: true, HighWatermark: 15},
 			{Topic: "a", Partition: 2},

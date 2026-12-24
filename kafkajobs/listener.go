@@ -245,6 +245,12 @@ func (d *Driver) partitionContext(listenerCtx context.Context, topic string, par
 func (d *Driver) newConsumerItem(cancelCtx context.Context, r *kgo.Record) *Item {
 	item := fromConsumer(r, d.pq, d.recordsCh, &d.stopped)
 	item.cancelCtx = cancelCtx
+	item.stats = d.stats
+	item.log = d.log
+	if d.cfg != nil && d.cfg.ConsumerOpts != nil && d.cfg.ConsumerOpts.RetryOnFail != nil {
+		item.retryMax = d.cfg.ConsumerOpts.RetryOnFail.MaxRetries
+		item.retryDelay = d.cfg.ConsumerOpts.RetryOnFail.Delay
+	}
 	return item
 }
 

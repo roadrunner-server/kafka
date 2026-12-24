@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"log/slog"
 	"maps"
 	"sync"
 	"sync/atomic"
@@ -34,11 +35,16 @@ type Item struct {
 
 	// kafka related fields
 	// private (used to commit messages)
-	stopped   *atomic.Uint64
-	cancelCtx context.Context
-	commitsCh chan *kgo.Record
-	pq        jobs.Queue
-	record    *kgo.Record
+	stopped     *atomic.Uint64
+	cancelCtx   context.Context
+	commitsCh   chan *kgo.Record
+	pq          jobs.Queue
+	record      *kgo.Record
+	retryMax    int
+	retryDelay  time.Duration
+	nackRetries atomic.Int64
+	stats       *consumerStats
+	log         *slog.Logger
 
 	// done is closed when a worker reply settles the record. The Serial
 	// listener waits on it before it inserts the next record of the partition.
@@ -140,9 +146,48 @@ func (i *Item) Ack() error {
 	}
 }
 
-// Nack skips the record: the next commit on the partition moves past its
-// offset. The only work is to open the serial gate.
+// Nack skips the record by default. When retry_on_fail is configured, Nack
+// requeues the record in memory up to retryMax times before dropping it.
 func (i *Item) Nack() error {
+	if i.retryMax <= 0 {
+		i.release()
+		return nil
+	}
+
+	if err := i.stateErr("negatively acknowledge"); err != nil {
+		i.release()
+		return err
+	}
+
+	attempt := i.nackRetries.Add(1)
+	if attempt <= int64(i.retryMax) {
+		if i.stats != nil {
+			i.stats.recordNackRequeue()
+		}
+		if i.log != nil {
+			i.log.Warn("requeuing failed kafka record after nack",
+				"id", i.ID(),
+				"topic", i.Options.Queue,
+				"partition", i.Options.Partition,
+				"offset", i.Options.Offset,
+				"attempt", attempt,
+				"max_retries", i.retryMax,
+				"delay", i.retryDelay)
+		}
+		return i.requeueAfter(nil, i.retryDelay)
+	}
+
+	if i.stats != nil {
+		i.stats.recordNackDropped()
+	}
+	if i.log != nil {
+		i.log.Error("dropping failed kafka record after exhausting nack retries",
+			"id", i.ID(),
+			"topic", i.Options.Queue,
+			"partition", i.Options.Partition,
+			"offset", i.Options.Offset,
+			"max_retries", i.retryMax)
+	}
 	i.release()
 	return nil
 }

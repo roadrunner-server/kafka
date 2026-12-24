@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/roadrunner-server/api-plugins/v6/status"
@@ -49,16 +50,20 @@ type ConsumerSnapshot struct {
 	AssignedPartitions int
 	PollsTotal         uint64
 	LastPollTimestamp  float64
+	NackRequeuesTotal  uint64
+	NackDroppedTotal   uint64
 	Partitions         []PartitionProgress
 }
 
 type consumerStats struct {
-	mu            sync.RWMutex
-	assigned      map[partitionKey]*partitionState
-	assignedSince time.Time
-	activeSince   time.Time
-	lastPollAt    time.Time
-	pollsTotal    uint64
+	mu                sync.RWMutex
+	assigned          map[partitionKey]*partitionState
+	assignedSince     time.Time
+	activeSince       time.Time
+	lastPollAt        time.Time
+	pollsTotal        uint64
+	nackRequeuesTotal atomic.Uint64
+	nackDroppedTotal  atomic.Uint64
 }
 
 func newConsumerStats(cfg *config) *consumerStats {
@@ -157,6 +162,14 @@ func (s *consumerStats) recordPollProgress(now time.Time) {
 	s.mu.Unlock()
 }
 
+func (s *consumerStats) recordNackRequeue() {
+	s.nackRequeuesTotal.Add(1)
+}
+
+func (s *consumerStats) recordNackDropped() {
+	s.nackDroppedTotal.Add(1)
+}
+
 func (d *Driver) groupHooks() []kgo.Opt {
 	if d.cfg == nil || d.cfg.GroupOpts == nil {
 		return nil
@@ -225,6 +238,8 @@ func (d *Driver) Snapshot() (ConsumerSnapshot, bool) {
 		Pipeline:           (*pipe).Name(),
 		AssignedPartitions: len(d.stats.assigned),
 		PollsTotal:         d.stats.pollsTotal,
+		NackRequeuesTotal:  d.stats.nackRequeuesTotal.Load(),
+		NackDroppedTotal:   d.stats.nackDroppedTotal.Load(),
 		Partitions:         make([]PartitionProgress, 0, len(d.stats.assigned)),
 	}
 	if !d.stats.lastPollAt.IsZero() {

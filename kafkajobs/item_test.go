@@ -3,6 +3,7 @@ package kafkajobs
 import (
 	"context"
 	"encoding/json/v2"
+	"log/slog"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -373,5 +374,150 @@ func TestRetryCanceledOnPartitionRevoke(t *testing.T) {
 			require.Failf(t, "unexpected retry after revoke", "got %#v", got)
 		case <-time.After(time.Hour):
 		}
+	})
+}
+
+func TestNackRetryOnFail(t *testing.T) {
+	t.Run("recovers before max_retries", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			q := make(queue)
+			commits := make(chan *kgo.Record, 1)
+			stats := newConsumerStats(nil)
+			logHandler := &syncCaptureHandler{}
+
+			item := newSerialItem(commits, q)
+			item.retryMax = 3
+			item.retryDelay = 250 * time.Millisecond
+			item.stats = stats
+			item.log = slog.New(logHandler)
+
+			for range 2 {
+				start := time.Now()
+				require.NoError(t, item.Nack())
+				require.False(t, released(item))
+				require.Same(t, item, <-q)
+				require.Equal(t, 250*time.Millisecond, time.Since(start))
+			}
+
+			require.Equal(t, uint64(2), stats.nackRequeuesTotal.Load())
+			require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
+			require.Equal(t, []string{
+				"requeuing failed kafka record after nack",
+				"requeuing failed kafka record after nack",
+			}, logHandler.messages())
+
+			require.NoError(t, item.Ack())
+			require.True(t, released(item))
+			require.Same(t, item.record, <-commits)
+		})
+	})
+
+	t.Run("drops after exhausting max_retries", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			q := make(queue)
+			stats := newConsumerStats(nil)
+			logHandler := &syncCaptureHandler{}
+
+			item := newSerialItem(nil, q)
+			item.retryMax = 2
+			item.retryDelay = 5 * time.Second
+			item.stats = stats
+			item.log = slog.New(logHandler)
+
+			for range 2 {
+				start := time.Now()
+				require.NoError(t, item.Nack())
+				require.False(t, released(item))
+				require.Same(t, item, <-q)
+				require.Equal(t, 5*time.Second, time.Since(start))
+			}
+
+			require.NoError(t, item.Nack())
+			require.True(t, released(item))
+			require.Empty(t, q)
+			require.Equal(t, uint64(2), stats.nackRequeuesTotal.Load())
+			require.Equal(t, uint64(1), stats.nackDroppedTotal.Load())
+			require.Equal(t, []string{
+				"requeuing failed kafka record after nack",
+				"requeuing failed kafka record after nack",
+				"dropping failed kafka record after exhausting nack retries",
+			}, logHandler.messages())
+		})
+	})
+
+	t.Run("explicit NackWithOptions(false) still drops immediately", func(t *testing.T) {
+		q := make(queue, 1)
+		stats := newConsumerStats(nil)
+		item := newSerialItem(nil, q)
+		item.retryMax = 3
+		item.retryDelay = 5 * time.Second
+		item.stats = stats
+
+		require.NoError(t, item.NackWithOptions(false, 0))
+		require.True(t, released(item))
+		require.Empty(t, q)
+		require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+		require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
+	})
+
+	t.Run("application Requeue does not consume retry_on_fail budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			q := make(queue)
+			stats := newConsumerStats(nil)
+			item := newSerialItem(nil, q)
+			item.retryMax = 1
+			item.retryDelay = 250 * time.Millisecond
+			item.stats = stats
+
+			require.NoError(t, item.Requeue(nil, 1))
+			require.Same(t, item, <-q)
+
+			start := time.Now()
+			require.NoError(t, item.Nack())
+			require.False(t, released(item))
+			require.Same(t, item, <-q)
+			require.Equal(t, 250*time.Millisecond, time.Since(start))
+			require.Equal(t, uint64(1), stats.nackRequeuesTotal.Load())
+			require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
+
+			require.NoError(t, item.Nack())
+			require.True(t, released(item))
+			require.Equal(t, uint64(1), stats.nackDroppedTotal.Load())
+		})
+	})
+
+	t.Run("stopped pipeline returns error and opens gate without retrying", func(t *testing.T) {
+		q := make(queue, 1)
+		stats := newConsumerStats(nil)
+		item := newSerialItem(nil, q)
+		item.retryMax = 3
+		item.retryDelay = 5 * time.Second
+		item.stats = stats
+		item.stopped.Store(1)
+
+		require.ErrorContains(t, item.Nack(), "the pipeline is probably stopped")
+		require.True(t, released(item))
+		require.Empty(t, q)
+		require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+		require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
+	})
+
+	t.Run("revoked partition returns error and opens gate without retrying", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		q := make(queue, 1)
+		stats := newConsumerStats(nil)
+		item := newSerialItem(nil, q)
+		item.cancelCtx = ctx
+		item.retryMax = 3
+		item.retryDelay = 5 * time.Second
+		item.stats = stats
+
+		require.ErrorContains(t, item.Nack(), "the partition was revoked")
+		require.True(t, released(item))
+		require.Empty(t, q)
+		require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+		require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
 	})
 }
