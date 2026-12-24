@@ -4,7 +4,11 @@ ini_set("display_errors", "stderr");
 require dirname(__DIR__) . "/vendor/autoload.php";
 
 $consumer = new Spiral\RoadRunner\Jobs\Consumer();
-$markerDir = getenv("RR_KAFKA_RETRY_MARKER_DIR") ?: sys_get_temp_dir();
+$markerDir = getenv("RR_KAFKA_RETRY_MARKER_DIR");
+if ($markerDir === false || $markerDir === "") {
+    fwrite(STDERR, "RR_KAFKA_RETRY_MARKER_DIR must be set\n");
+    exit(2);
+}
 
 while ($task = $consumer->waitTask()) {
     try {
@@ -12,8 +16,10 @@ while ($task = $consumer->waitTask()) {
 
         if (str_starts_with($payload, "crash-once:")) {
             $marker = rtrim($markerDir, "/\\") . "/rr_kafka_retry_" . preg_replace('/[^a-zA-Z0-9._-]/', "_", $payload);
-            if (!file_exists($marker)) {
-                file_put_contents($marker, "1");
+            $fp = @fopen($marker, "xb");
+            if ($fp !== false) {
+                fwrite($fp, "1");
+                fclose($fp);
                 exit(1);
             }
             $task->ack();
