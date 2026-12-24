@@ -2,6 +2,8 @@ package kafkajobs
 
 import (
 	"log/slog"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -189,6 +191,140 @@ func TestGroupOptions(t *testing.T) {
 			cl, err := kgo.NewClient(opts...)
 			require.NoError(t, err)
 			cl.Close()
+		})
+	}
+}
+
+// TestRetryOnFailConfig covers consumer_options.retry_on_fail defaults,
+// validation, overflow safety, and warning logs.
+func TestRetryOnFailConfig(t *testing.T) {
+	tests := []struct {
+		name      string
+		consumer  *ConsumerOpts
+		group     *GroupOptions
+		wantErr   string
+		wantDelay time.Duration
+		wantWarn  string
+		noWarn    bool
+	}{
+		{
+			name:     "disabled when nil",
+			consumer: &ConsumerOpts{Topics: []string{"foo"}},
+			noWarn:   true,
+		},
+		{
+			name:      "default delay when zero in Serial mode",
+			consumer:  &ConsumerOpts{Topics: []string{"foo"}, PipeliningStrategy: SerialPipelining, RetryOnFail: &RetryOnFail{MaxRetries: 3}},
+			wantDelay: 5 * time.Second,
+			noWarn:    true,
+		},
+		{
+			name:      "minimum delay accepted in Serial mode",
+			consumer:  &ConsumerOpts{Topics: []string{"foo"}, PipeliningStrategy: SerialPipelining, RetryOnFail: &RetryOnFail{MaxRetries: 3, Delay: 100 * time.Millisecond}},
+			wantDelay: 100 * time.Millisecond,
+			noWarn:    true,
+		},
+		{
+			name:     "zero max_retries rejected",
+			consumer: &ConsumerOpts{Topics: []string{"foo"}, RetryOnFail: &RetryOnFail{MaxRetries: 0}},
+			wantErr:  "retry_on_fail.max_retries must be positive",
+		},
+		{
+			name:     "negative max_retries rejected",
+			consumer: &ConsumerOpts{Topics: []string{"foo"}, RetryOnFail: &RetryOnFail{MaxRetries: -1}},
+			wantErr:  "retry_on_fail.max_retries must be positive",
+		},
+		{
+			name:     "negative delay rejected",
+			consumer: &ConsumerOpts{Topics: []string{"foo"}, RetryOnFail: &RetryOnFail{MaxRetries: 1, Delay: -time.Second}},
+			wantErr:  "retry_on_fail.delay must not be negative",
+		},
+		{
+			name:     "delay below minimum rejected",
+			consumer: &ConsumerOpts{Topics: []string{"foo"}, RetryOnFail: &RetryOnFail{MaxRetries: 1, Delay: 50 * time.Millisecond}},
+			wantErr:  "retry_on_fail.delay must be at least 100ms",
+		},
+		{
+			name:      "FanOut logs warning",
+			consumer:  &ConsumerOpts{Topics: []string{"foo"}, PipeliningStrategy: FanOutPipelining, RetryOnFail: &RetryOnFail{MaxRetries: 3, Delay: time.Second}},
+			wantDelay: time.Second,
+			wantWarn:  "FanOut",
+		},
+		{
+			name:      "Serial budget equal to max_poll_interval logs warning",
+			consumer:  &ConsumerOpts{Topics: []string{"foo"}, PipeliningStrategy: SerialPipelining, MaxPollInterval: 15 * time.Second, RetryOnFail: &RetryOnFail{MaxRetries: 3, Delay: 5 * time.Second}},
+			wantDelay: 5 * time.Second,
+			wantWarn:  "max_poll_interval",
+		},
+		{
+			name:      "Serial budget below max_poll_interval logs no warning",
+			consumer:  &ConsumerOpts{Topics: []string{"foo"}, PipeliningStrategy: SerialPipelining, MaxPollInterval: 16 * time.Second, RetryOnFail: &RetryOnFail{MaxRetries: 3, Delay: 5 * time.Second}},
+			wantDelay: 5 * time.Second,
+			noWarn:    true,
+		},
+		{
+			name:      "Serial huge max_retries does not overflow max_poll_interval check",
+			consumer:  &ConsumerOpts{Topics: []string{"foo"}, PipeliningStrategy: SerialPipelining, MaxPollInterval: 15 * time.Second, RetryOnFail: &RetryOnFail{MaxRetries: math.MaxInt, Delay: 5 * time.Second}},
+			wantDelay: 5 * time.Second,
+			wantWarn:  "max_poll_interval",
+		},
+		{
+			name:      "Serial with BlockRebalanceOnPoll and default rebalance_timeout warns",
+			consumer:  &ConsumerOpts{Topics: []string{"foo"}, PipeliningStrategy: SerialPipelining, RetryOnFail: &RetryOnFail{MaxRetries: 12, Delay: 5 * time.Second}},
+			group:     &GroupOptions{GroupID: "g", BlockRebalanceOnPoll: true},
+			wantDelay: 5 * time.Second,
+			wantWarn:  "rebalance_timeout",
+		},
+		{
+			name:      "Serial with BlockRebalanceOnPoll and explicit rebalance_timeout warns",
+			consumer:  &ConsumerOpts{Topics: []string{"foo"}, PipeliningStrategy: SerialPipelining, RetryOnFail: &RetryOnFail{MaxRetries: 2, Delay: 5 * time.Second}},
+			group:     &GroupOptions{GroupID: "g", BlockRebalanceOnPoll: true, RebalanceTimeout: 10 * time.Second},
+			wantDelay: 5 * time.Second,
+			wantWarn:  "rebalance_timeout",
+		},
+		{
+			name:      "Serial without BlockRebalanceOnPoll does not warn on rebalance_timeout",
+			consumer:  &ConsumerOpts{Topics: []string{"foo"}, PipeliningStrategy: SerialPipelining, RetryOnFail: &RetryOnFail{MaxRetries: 3, Delay: 5 * time.Second}},
+			group:     &GroupOptions{GroupID: "g", BlockRebalanceOnPoll: false, RebalanceTimeout: 10 * time.Second},
+			wantDelay: 5 * time.Second,
+			noWarn:    true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &syncCaptureHandler{}
+			cfg := &config{
+				Brokers:      []string{"127.0.0.1:9092"},
+				ConsumerOpts: tc.consumer,
+				GroupOpts:    tc.group,
+			}
+
+			_, err := cfg.InitDefault(slog.New(handler))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+			if tc.consumer.RetryOnFail != nil {
+				require.Equal(t, tc.wantDelay, tc.consumer.RetryOnFail.Delay)
+			}
+
+			msgs := handler.messages()
+			if tc.noWarn {
+				require.Empty(t, msgs)
+			}
+			if tc.wantWarn != "" {
+				found := false
+				for _, msg := range msgs {
+					if strings.Contains(msg, tc.wantWarn) {
+						found = true
+						break
+					}
+				}
+				require.Truef(t, found, "expected warning containing %q, got %v", tc.wantWarn, msgs)
+			}
 		})
 	}
 }

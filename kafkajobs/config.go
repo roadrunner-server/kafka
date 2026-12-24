@@ -24,7 +24,10 @@ const (
 	defaultPingTimeout       = time.Second * 10
 	defaultTLSTimeout        = time.Second * 10
 	defaultSessionTimeout    = time.Second * 45
+	defaultRebalanceTimeout  = time.Second * 60
 	defaultHeartbeatInterval = time.Second * 3
+	defaultRetryOnFailDelay  = time.Second * 5
+	minRetryOnFailDelay      = time.Millisecond * 100
 	minGroupTimeout          = time.Millisecond * 100
 )
 
@@ -316,6 +319,10 @@ func (c *config) InitDefault(l *slog.Logger) ([]kgo.Opt, error) {
 		if c.ConsumerOpts.MaxPollInterval < 0 {
 			return nil, errors.Str("max_poll_interval must not be negative")
 		}
+
+		if err := c.validateRetryOnFail(l); err != nil {
+			return nil, err
+		}
 	}
 
 	if c.Ping == nil {
@@ -466,4 +473,62 @@ func (c *config) groupOpts() ([]kgo.Opt, error) {
 	opts = append(opts, kgo.AutoCommitMarks())
 
 	return opts, nil
+}
+
+func (c *config) validateRetryOnFail(l *slog.Logger) error {
+	r := c.ConsumerOpts.RetryOnFail
+	if r == nil {
+		return nil
+	}
+
+	if r.MaxRetries <= 0 {
+		return errors.Str("retry_on_fail.max_retries must be positive")
+	}
+
+	if r.Delay < 0 {
+		return errors.Str("retry_on_fail.delay must not be negative")
+	}
+
+	if r.Delay == 0 {
+		r.Delay = defaultRetryOnFailDelay
+	} else if r.Delay < minRetryOnFailDelay {
+		return errors.Errorf("retry_on_fail.delay must be at least %s", minRetryOnFailDelay)
+	}
+
+	if c.ConsumerOpts.PipeliningStrategy == FanOutPipelining {
+		l.Warn("retry_on_fail with FanOut pipelining does not prevent offset skips on restart or rebalance")
+		return nil
+	}
+
+	if retryBudgetExceeds(r.MaxRetries, r.Delay, c.ConsumerOpts.MaxPollInterval) {
+		l.Warn("retry_on_fail budget can exceed max_poll_interval in Serial mode",
+			"max_retries", r.MaxRetries,
+			"delay", r.Delay,
+			"max_poll_interval", c.ConsumerOpts.MaxPollInterval)
+	}
+
+	if c.GroupOpts != nil && c.GroupOpts.BlockRebalanceOnPoll {
+		rebalanceTimeout := cmp.Or(c.GroupOpts.RebalanceTimeout, defaultRebalanceTimeout)
+		if retryBudgetExceeds(r.MaxRetries, r.Delay, rebalanceTimeout) {
+			l.Warn("retry_on_fail budget can exceed rebalance_timeout with block_rebalance_on_poll in Serial mode",
+				"max_retries", r.MaxRetries,
+				"delay", r.Delay,
+				"rebalance_timeout", rebalanceTimeout)
+		}
+	}
+
+	return nil
+}
+
+func retryBudgetExceeds(maxRetries int, delay, limit time.Duration) bool {
+	if limit <= 0 || delay <= 0 || maxRetries <= 0 {
+		return false
+	}
+
+	q := limit / delay
+	if limit%delay == 0 {
+		return int64(maxRetries) >= int64(q)
+	}
+
+	return int64(maxRetries) > int64(q)
 }
