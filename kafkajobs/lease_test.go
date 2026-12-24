@@ -2,6 +2,7 @@ package kafkajobs
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -145,13 +146,10 @@ func TestInsertSerialStopsOnPartitionRevoke(t *testing.T) {
 }
 
 func TestRevokeDoesNotDeadlockWithDriverMutex(t *testing.T) {
-	cl, err := kgo.NewClient(
-		kgo.SeedBrokers("127.0.0.1:1"),
-		kgo.ConsumerGroup("g1"),
-		kgo.AutoCommitMarks(),
-	)
-	require.NoError(t, err)
-	t.Cleanup(cl.Close)
+	direct := newTestDriver("direct", &config{
+		ConsumerOpts: &ConsumerOpts{Topics: []string{"t"}},
+	})
+	require.Nil(t, direct.groupHooks())
 
 	d := newTestDriver("p", &config{
 		ConsumerOpts: &ConsumerOpts{Topics: []string{"t"}},
@@ -159,9 +157,40 @@ func TestRevokeDoesNotDeadlockWithDriverMutex(t *testing.T) {
 	})
 	d.leases = newPartitionLeases(t.Context())
 	d.pq = make(queue, 1)
+
+	hooks := d.groupHooks()
+	require.Len(t, hooks, 3)
+
+	opts := append([]kgo.Opt{
+		kgo.SeedBrokers("127.0.0.1:1"),
+		kgo.ConsumerGroup("g1"),
+		kgo.AutoCommitMarks(),
+	}, hooks...)
+	cl, err := kgo.NewClient(opts...)
+	require.NoError(t, err)
+	t.Cleanup(cl.Close)
 	d.kafkaClient = cl
 
-	d.onPartitionsAssigned(t.Context(), cl, map[string][]int32{"t": {0, 1}})
+	runWithDriverLock := func(name string, fn func()) {
+		t.Helper()
+		d.mu.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fn()
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			d.mu.Unlock()
+			require.FailNowf(t, "group hook deadlocked", "%s deadlocked while Driver.mu was held", name)
+		}
+		d.mu.Unlock()
+	}
+
+	runWithDriverLock("onPartitionsAssigned", func() {
+		d.onPartitionsAssigned(t.Context(), cl, map[string][]int32{"t": {0, 1}})
+	})
 	lease0, ok := d.leases.lease("t", 0)
 	require.True(t, ok)
 	ctx0 := lease0.ctx
@@ -169,19 +198,9 @@ func TestRevokeDoesNotDeadlockWithDriverMutex(t *testing.T) {
 	require.True(t, ok)
 	ctx1 := lease1.ctx
 
-	d.mu.Lock()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	runWithDriverLock("onPartitionsRevoked", func() {
 		d.onPartitionsRevoked(t.Context(), cl, map[string][]int32{"t": {0}})
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		d.mu.Unlock()
-		require.FailNow(t, "onPartitionsRevoked deadlocked while Driver.mu was held")
-	}
-	d.mu.Unlock()
+	})
 
 	require.ErrorIs(t, ctx0.Err(), context.Canceled)
 	_, ok = d.leases.lease("t", 0)
@@ -193,7 +212,9 @@ func TestRevokeDoesNotDeadlockWithDriverMutex(t *testing.T) {
 	require.Equal(t, 1, snap.AssignedPartitions)
 
 	// OnPartitionsLost cancels leases and removes assigned partition stats.
-	d.onPartitionsLost(t.Context(), cl, map[string][]int32{"t": {1}})
+	runWithDriverLock("onPartitionsLost", func() {
+		d.onPartitionsLost(t.Context(), cl, map[string][]int32{"t": {1}})
+	})
 	require.ErrorIs(t, ctx1.Err(), context.Canceled)
 	_, ok = d.leases.lease("t", 1)
 	require.False(t, ok)
@@ -203,7 +224,9 @@ func TestRevokeDoesNotDeadlockWithDriverMutex(t *testing.T) {
 	require.Equal(t, 0, snap.AssignedPartitions)
 
 	// Driver.Stop closes any remaining active leases.
-	d.onPartitionsAssigned(t.Context(), cl, map[string][]int32{"t": {2}})
+	runWithDriverLock("onPartitionsAssigned", func() {
+		d.onPartitionsAssigned(t.Context(), cl, map[string][]int32{"t": {2}})
+	})
 	lease2, ok := d.leases.lease("t", 2)
 	require.True(t, ok)
 	ctx2 := lease2.ctx
@@ -227,9 +250,19 @@ func (m *fakeCommitMarker) MarkCommitRecords(recs ...*kgo.Record) {
 func (m *fakeCommitMarker) marked() []*kgo.Record {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]*kgo.Record, len(m.records))
-	copy(out, m.records)
-	return out
+	return slices.Clone(m.records)
+}
+
+type blockingCommitMarker struct {
+	fakeCommitMarker
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (m *blockingCommitMarker) MarkCommitRecords(recs ...*kgo.Record) {
+	close(m.entered)
+	<-m.release
+	m.fakeCommitMarker.MarkCommitRecords(recs...)
 }
 
 func TestAckRevokeAndReassignNoStaleCommit(t *testing.T) {
@@ -268,31 +301,75 @@ func TestAckRevokeAndReassignNoStaleCommit(t *testing.T) {
 	require.True(t, released(item2))
 	require.Equal(t, []*kgo.Record{rec2}, marker.marked())
 
-	// Concurrent Ack and revoke must never mark after revoke returns.
-	leases.assign(map[string][]int32{"t": {1}})
-	lease3, ok := leases.lease("t", 1)
-	require.True(t, ok)
+	// Concurrent Ack and revoke must wait for an accepted mark and reject later marks.
+	t.Run("markCommit blocks revoke until MarkCommitRecords completes", func(t *testing.T) {
+		concurrentLeases := newPartitionLeases(t.Context())
+		concurrentLeases.assign(map[string][]int32{"t": {1}})
+		lease3, ok := concurrentLeases.lease("t", 1)
+		require.True(t, ok)
 
-	rec3 := &kgo.Record{Topic: "t", Partition: 1, Offset: 7}
-	item3 := newSerialItem(make(queue, 1))
-	item3.lease = lease3
-	item3.marker = marker
-	item3.record = rec3
-	item3.cancelCtx = lease3.ctx
+		blocker := &blockingCommitMarker{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
 
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		_ = item3.Ack()
+		rec3 := &kgo.Record{Topic: "t", Partition: 1, Offset: 7}
+		item3 := newSerialItem(make(queue, 1))
+		item3.lease = lease3
+		item3.marker = blocker
+		item3.record = rec3
+		item3.cancelCtx = lease3.ctx
+
+		ackDone := make(chan error, 1)
+		go func() {
+			ackDone <- item3.Ack()
+		}()
+
+		select {
+		case <-blocker.entered:
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "timed out waiting for MarkCommitRecords to start")
+		}
+
+		revokeDone := make(chan struct{})
+		go func() {
+			defer close(revokeDone)
+			concurrentLeases.revoke(map[string][]int32{"t": {1}})
+		}()
+
+		// sync.RWMutex is not durably blocking in synctest, so observe the block with a short timer.
+		select {
+		case <-revokeDone:
+			close(blocker.release)
+			require.FailNow(t, "revoke returned while MarkCommitRecords was still running")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(blocker.release)
+		select {
+		case err := <-ackDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "timed out waiting for Ack to finish")
+		}
+		select {
+		case <-revokeDone:
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "timed out waiting for revoke to finish")
+		}
+
+		require.ErrorIs(t, lease3.ctx.Err(), context.Canceled)
+		require.Equal(t, []*kgo.Record{rec3}, blocker.marked())
+
+		staleItem := newSerialItem(make(queue, 1))
+		staleItem.lease = lease3
+		staleItem.marker = &blocker.fakeCommitMarker
+		staleItem.record = &kgo.Record{Topic: "t", Partition: 1, Offset: 8}
+		staleItem.cancelCtx = lease3.ctx
+
+		require.ErrorContains(t, staleItem.Ack(), "partition was revoked")
+		require.Equal(t, []*kgo.Record{rec3}, blocker.marked())
 	})
-	wg.Go(func() {
-		leases.revoke(map[string][]int32{"t": {1}})
-	})
-	wg.Wait()
-
-	require.ErrorIs(t, lease3.ctx.Err(), context.Canceled)
-	markedAfterRevoke := len(marker.marked())
-	require.ErrorContains(t, item3.Ack(), "partition was revoked")
-	require.Len(t, marker.marked(), markedAfterRevoke)
 }
 
 type callbackQueue struct {
@@ -346,10 +423,12 @@ func TestCaptureFetchBatchAndInsertPaths(t *testing.T) {
 		require.Empty(t, q)
 	})
 
-	t.Run("insertFanOut skips missing lease and stops on mid-batch revoke", func(t *testing.T) {
+	t.Run("insertFanOut skips missing lease and keeps active partitions after partial revoke", func(t *testing.T) {
 		leases := newPartitionLeases(t.Context())
-		leases.assign(map[string][]int32{"t": {0}})
+		leases.assign(map[string][]int32{"t": {0, 1}})
 		lease0, ok := leases.lease("t", 0)
+		require.True(t, ok)
+		lease1, ok := leases.lease("t", 1)
 		require.True(t, ok)
 
 		var inserted []*Item
@@ -358,8 +437,10 @@ func TestCaptureFetchBatchAndInsertPaths(t *testing.T) {
 				it, isItem := item.(*Item)
 				require.True(t, isItem)
 				inserted = append(inserted, it)
-				// Revoke after the first record enters the queue.
-				leases.revoke(map[string][]int32{"t": {0}})
+				if it.Options.Partition == 0 && it.Options.Offset == 0 {
+					// Revoke partition 0 while partition 1 remains assigned.
+					leases.revoke(map[string][]int32{"t": {0}})
+				}
 			},
 		}
 		d := &Driver{
@@ -374,28 +455,82 @@ func TestCaptureFetchBatchAndInsertPaths(t *testing.T) {
 			stats:  newConsumerStats(nil),
 		}
 
-		// Missing lease for partition 1 and empty partition 2 are dropped at capture.
+		// Missing lease for partition 2 and empty partition 3 are dropped at capture.
 		fetches := kgo.Fetches{{
 			Topics: []kgo.FetchTopic{{
 				Topic: "t",
 				Partitions: []kgo.FetchPartition{
-					{Partition: 1, Records: []*kgo.Record{{Topic: "t", Partition: 1, Offset: 0}}},
-					{Partition: 2},
+					{Partition: 2, Records: []*kgo.Record{{Topic: "t", Partition: 2, Offset: 0}}},
+					{Partition: 3},
 					{Partition: 0, Records: []*kgo.Record{
 						{Topic: "t", Partition: 0, Offset: 0},
 						{Topic: "t", Partition: 0, Offset: 1},
+					}},
+					{Partition: 1, Records: []*kgo.Record{
+						{Topic: "t", Partition: 1, Offset: 10},
+						{Topic: "t", Partition: 1, Offset: 11},
 					}},
 				},
 			}},
 		}}
 		batch := d.captureFetchBatch(t.Context(), fetches)
-		require.Len(t, batch, 1)
+		require.Len(t, batch, 2)
 
 		d.insertFanOut(t.Context(), batch)
 
-		require.Len(t, inserted, 1)
+		require.Len(t, inserted, 3)
 		require.Same(t, lease0, inserted[0].lease)
+		require.Equal(t, int32(0), inserted[0].Options.Partition)
 		require.Equal(t, int64(0), inserted[0].Options.Offset)
+		require.Same(t, lease1, inserted[1].lease)
+		require.Equal(t, int32(1), inserted[1].Options.Partition)
+		require.Equal(t, int64(10), inserted[1].Options.Offset)
+		require.Same(t, lease1, inserted[2].lease)
+		require.Equal(t, int32(1), inserted[2].Options.Partition)
+		require.Equal(t, int64(11), inserted[2].Options.Offset)
+	})
+
+	t.Run("insertFanOut stops remaining partitions when listener context cancels", func(t *testing.T) {
+		leases := newPartitionLeases(t.Context())
+		leases.assign(map[string][]int32{"t": {0, 1}})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		var inserted []*Item
+		q := &callbackQueue{
+			onInsert: func(item jobs.Job) {
+				it, isItem := item.(*Item)
+				require.True(t, isItem)
+				inserted = append(inserted, it)
+				cancel()
+			},
+		}
+		d := &Driver{
+			cfg: &config{
+				ConsumerOpts: &ConsumerOpts{Topics: []string{"t"}, PipeliningStrategy: FanOutPipelining},
+				GroupOpts:    &GroupOptions{GroupID: "g1"},
+			},
+			pq:     q,
+			tracer: noop.NewTracerProvider(),
+			prop:   propagation.NewCompositeTextMapPropagator(),
+			leases: leases,
+			stats:  newConsumerStats(nil),
+		}
+
+		fetches := kgo.Fetches{{
+			Topics: []kgo.FetchTopic{{
+				Topic: "t",
+				Partitions: []kgo.FetchPartition{
+					{Partition: 0, Records: []*kgo.Record{{Topic: "t", Partition: 0, Offset: 0}}},
+					{Partition: 1, Records: []*kgo.Record{{Topic: "t", Partition: 1, Offset: 10}}},
+				},
+			}},
+		}}
+		batch := d.captureFetchBatch(ctx, fetches)
+		require.Len(t, batch, 2)
+
+		d.insertFanOut(ctx, batch)
+		require.Len(t, inserted, 1)
+		require.Equal(t, int32(0), inserted[0].Options.Partition)
 	})
 
 	t.Run("non-group captureFetchBatch falls back to listener context", func(t *testing.T) {

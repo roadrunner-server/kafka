@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -569,14 +570,16 @@ func TestSerialRetryOnFail(t *testing.T) {
 	}
 	require.Equal(t, want, startedIDs(rr))
 
-	mfs, err := reg.Gather()
-	require.NoError(t, err)
-	requeues, ok := gatherMetricValue(mfs, "rr_kafka_consumer_nack_requeues_total", map[string]string{"pipeline": pipeline})
-	require.True(t, ok)
-	require.InDelta(t, 3, requeues, 1e-6)
-	dropped, ok := gatherMetricValue(mfs, "rr_kafka_consumer_nack_dropped_total", map[string]string{"pipeline": pipeline})
-	require.True(t, ok)
-	require.InDelta(t, 1, dropped, 1e-6)
+	require.Eventually(t, func() bool {
+		mfs, err := reg.Gather()
+		if err != nil {
+			return false
+		}
+		labels := map[string]string{"pipeline": pipeline}
+		requeues, okR := gatherMetricValue(mfs, "rr_kafka_consumer_nack_requeues_total", labels)
+		dropped, okD := gatherMetricValue(mfs, "rr_kafka_consumer_nack_dropped_total", labels)
+		return okR && okD && math.Abs(requeues-3) <= 1e-6 && math.Abs(dropped-1) <= 1e-6
+	}, 5*time.Second, 50*time.Millisecond)
 
 	helpers.DestroyPipelines(serialRetryAddr, pipeline)(t)
 	rr.WaitLog(t, "pipeline was stopped", 1)

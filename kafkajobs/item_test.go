@@ -13,6 +13,9 @@ import (
 	"github.com/roadrunner-server/api-plugins/v6/jobs"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // testMessage is the jobs.Message the jobs plugin hands to Push.
@@ -385,8 +388,8 @@ func TestRetryCanceledOnPartitionRevoke(t *testing.T) {
 }
 
 type blockingContextQueue struct {
-	started  chan struct{}
-	inserted atomic.Int64
+	started chan struct{}
+	done    chan struct{}
 }
 
 func (*blockingContextQueue) Insert(jobs.Job)          { panic("unexpected Insert call") }
@@ -395,6 +398,7 @@ func (*blockingContextQueue) ExtractMin() jobs.Job     { return nil }
 func (*blockingContextQueue) Len() uint64              { return 0 }
 
 func (q *blockingContextQueue) InsertContext(ctx context.Context, _ jobs.Job) error {
+	defer close(q.done)
 	close(q.started)
 	<-ctx.Done()
 	return ctx.Err()
@@ -403,7 +407,10 @@ func (q *blockingContextQueue) InsertContext(ctx context.Context, _ jobs.Job) er
 func TestBlockedRetryInsertCanceledOnRevoke(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
-		q := &blockingContextQueue{started: make(chan struct{})}
+		q := &blockingContextQueue{
+			started: make(chan struct{}),
+			done:    make(chan struct{}),
+		}
 		stats := newConsumerStats(nil)
 
 		item := newSerialItem(q)
@@ -416,10 +423,47 @@ func TestBlockedRetryInsertCanceledOnRevoke(t *testing.T) {
 		<-q.started
 
 		cancel()
+		<-q.done
 		synctest.Wait()
 
-		require.Equal(t, int64(0), q.inserted.Load())
 		require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+	})
+}
+
+func TestDriverInsertCanceledOnRevoke(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	synctest.Test(t, func(t *testing.T) {
+		q := &blockingContextQueue{
+			started: make(chan struct{}),
+			done:    make(chan struct{}),
+		}
+		d := &Driver{
+			pq:     q,
+			tracer: tp,
+			prop:   propagation.NewCompositeTextMapPropagator(),
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		item := newSerialItem(q)
+		item.cancelCtx = ctx
+
+		insertDone := make(chan struct{})
+		go func() {
+			defer close(insertDone)
+			d.insert(item)
+		}()
+
+		<-q.started
+		cancel()
+		<-q.done
+		<-insertDone
+
+		spans := exp.GetSpans()
+		require.Len(t, spans, 1)
+		require.Equal(t, "kafka_listener", spans[0].Name)
 	})
 }
 
@@ -571,26 +615,87 @@ func TestNackRetryOnFail(t *testing.T) {
 		})
 	})
 
-	t.Run("concurrent Nack and Ack calls produce at most one drop", func(t *testing.T) {
-		q := make(queue, 8)
-		stats := newConsumerStats(nil)
-		item := newSerialItem(q)
-		item.retryMax = 1
-		item.retryDelay = 50 * time.Millisecond
-		item.stats = stats
+	t.Run("Ack after drop does not commit", func(t *testing.T) {
+		leases := newPartitionLeases(t.Context())
+		leases.assign(map[string][]int32{"foo": {0}})
+		lease, ok := leases.lease("foo", 0)
+		require.True(t, ok)
 
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Go(func() {
-				_ = item.Nack()
-			})
-		}
-		wg.Go(func() {
-			_ = item.Ack()
+		marker := &fakeCommitMarker{}
+		item := newSerialItem(make(queue, 1))
+		item.lease = lease
+		item.marker = marker
+		item.cancelCtx = lease.ctx
+		item.retryMax = 3
+		item.retryDelay = 5 * time.Second
+
+		require.NoError(t, item.NackWithOptions(false, 0))
+		require.NoError(t, item.Ack())
+		require.Empty(t, marker.marked())
+
+		synctest.Test(t, func(t *testing.T) {
+			bubbleLeases := newPartitionLeases(t.Context())
+			bubbleLeases.assign(map[string][]int32{"foo": {0}})
+			bubbleLease, ok := bubbleLeases.lease("foo", 0)
+			require.True(t, ok)
+
+			bubbleMarker := &fakeCommitMarker{}
+			q := make(queue)
+			stats := newConsumerStats(nil)
+			exhausted := newSerialItem(q)
+			exhausted.lease = bubbleLease
+			exhausted.marker = bubbleMarker
+			exhausted.cancelCtx = bubbleLease.ctx
+			exhausted.retryMax = 1
+			exhausted.retryDelay = 100 * time.Millisecond
+			exhausted.stats = stats
+
+			require.NoError(t, exhausted.Nack())
+			require.Same(t, exhausted, <-q)
+			require.NoError(t, exhausted.Nack())
+			require.NoError(t, exhausted.Ack())
+			require.Equal(t, uint64(1), stats.nackDroppedTotal.Load())
+			require.Empty(t, bubbleMarker.marked())
 		})
-		wg.Wait()
+	})
 
-		require.LessOrEqual(t, stats.nackDroppedTotal.Load(), uint64(1))
+	t.Run("concurrent Nack and Ack calls produce at most one drop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			leases := newPartitionLeases(t.Context())
+			leases.assign(map[string][]int32{"foo": {0}})
+			lease, ok := leases.lease("foo", 0)
+			require.True(t, ok)
+
+			marker := &fakeCommitMarker{}
+			q := make(queue, 8)
+			stats := newConsumerStats(nil)
+			item := newSerialItem(q)
+			item.lease = lease
+			item.marker = marker
+			item.cancelCtx = lease.ctx
+			item.retryMax = 1
+			item.retryDelay = 50 * time.Millisecond
+			item.stats = stats
+
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					_ = item.Nack()
+				})
+			}
+			wg.Go(func() {
+				_ = item.Ack()
+			})
+			wg.Wait()
+
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+
+			require.True(t, released(item))
+			require.Equal(t, uint64(1), stats.nackDroppedTotal.Load()+uint64(len(marker.marked())))
+			require.Empty(t, q)
+			require.Equal(t, uint64(0), stats.nackRequeuesTotal.Load())
+		})
 	})
 
 	t.Run("application Requeue does not consume retry_on_fail budget", func(t *testing.T) {
@@ -717,21 +822,35 @@ func TestNackWithOptionsNonPositiveDelay(t *testing.T) {
 				require.Equal(t, time.Duration(0), time.Since(start))
 			})
 
-			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(t.Context())
-				q := make(queue)
-				item := newSerialItem(q)
-				item.cancelCtx = ctx
+			for _, staleCase := range []struct {
+				name  string
+				setup func(*Item, context.CancelFunc)
+			}{
+				{name: "revoked", setup: func(_ *Item, cancel context.CancelFunc) { cancel() }},
+				{name: "stopped", setup: func(i *Item, _ context.CancelFunc) { i.stopped.Store(1) }},
+				{name: "settled", setup: func(i *Item, _ context.CancelFunc) { i.settled.Store(true) }},
+			} {
+				t.Run("skips stale/"+staleCase.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						ctx, cancel := context.WithCancel(t.Context())
+						defer cancel()
 
-				require.NoError(t, item.NackWithOptions(true, tc.delay))
-				cancel()
+						q := make(queue)
+						item := newSerialItem(q)
+						item.cancelCtx = ctx
+						staleCase.setup(item, cancel)
 
-				select {
-				case got := <-q:
-					require.Failf(t, "unexpected insert after cancel", "got %#v", got)
-				case <-time.After(time.Hour):
-				}
-			})
+						item.scheduleRequeue(nil, time.Duration(tc.delay)*time.Second, false)
+						synctest.Wait()
+
+						select {
+						case got := <-q:
+							require.Failf(t, "unexpected insert for stale item", "got %#v", got)
+						case <-time.After(time.Hour):
+						}
+					})
+				})
+			}
 		})
 	}
 }

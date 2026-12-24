@@ -5,8 +5,8 @@ require dirname(__DIR__) . "/vendor/autoload.php";
 
 $consumer = new Spiral\RoadRunner\Jobs\Consumer();
 $markerDir = getenv("RR_KAFKA_RETRY_MARKER_DIR");
-if ($markerDir === false || $markerDir === "") {
-    fwrite(STDERR, "RR_KAFKA_RETRY_MARKER_DIR must be set\n");
+if ($markerDir === false || $markerDir === "" || !is_dir($markerDir)) {
+    fwrite(STDERR, "RR_KAFKA_RETRY_MARKER_DIR must be an existing directory\n");
     exit(2);
 }
 
@@ -21,6 +21,11 @@ while ($task = $consumer->waitTask()) {
                 fwrite($fp, "1");
                 fclose($fp);
                 exit(1);
+            }
+            if (!is_file($marker)) {
+                $err = error_get_last();
+                fwrite(STDERR, "failed to create retry marker: " . ($err["message"] ?? "unknown error") . "\n");
+                exit(2);
             }
             $task->ack();
             continue;
