@@ -36,6 +36,8 @@ func TestPluginMetricsCollector(t *testing.T) {
 			AssignedPartitions: 2,
 			PollsTotal:         7,
 			LastPollTimestamp:  1700000123.5,
+			NackRequeuesTotal:  4,
+			NackDroppedTotal:   1,
 			Partitions: []kafkajobs.PartitionProgress{
 				{
 					Topic:              "events",
@@ -71,6 +73,8 @@ func TestPluginMetricsCollector(t *testing.T) {
 
 	require.InDelta(t, 1700000123.5, singleMetricValue(t, byName["rr_kafka_consumer_last_poll_timestamp_seconds"], map[string]string{"pipeline": "orders"}), 1e-6)
 	require.InDelta(t, 7, singleMetricValue(t, byName["rr_kafka_consumer_polls_total"], map[string]string{"pipeline": "orders"}), 1e-6)
+	require.InDelta(t, 4, singleMetricValue(t, byName["rr_kafka_consumer_nack_requeues_total"], map[string]string{"pipeline": "orders"}), 1e-6)
+	require.InDelta(t, 1, singleMetricValue(t, byName["rr_kafka_consumer_nack_dropped_total"], map[string]string{"pipeline": "orders"}), 1e-6)
 	require.InDelta(t, 2, singleMetricValue(t, byName["rr_kafka_consumer_assigned_partitions"], map[string]string{"pipeline": "orders"}), 1e-6)
 	require.InDelta(t, 41, singleMetricValue(t, byName["rr_kafka_consumer_partition_offset"], map[string]string{"pipeline": "orders", "topic": "events", "partition": "0"}), 1e-6)
 	require.InDelta(t, 42, singleMetricValue(t, byName["rr_kafka_consumer_partition_committed_offset"], map[string]string{"pipeline": "orders", "topic": "events", "partition": "0"}), 1e-6)
