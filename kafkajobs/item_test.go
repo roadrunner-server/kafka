@@ -399,6 +399,7 @@ func TestNackRetryOnFail(t *testing.T) {
 				require.Equal(t, 250*time.Millisecond, time.Since(start))
 			}
 
+			synctest.Wait()
 			require.Equal(t, uint64(2), stats.nackRequeuesTotal.Load())
 			require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
 			require.Equal(t, []string{
@@ -433,6 +434,7 @@ func TestNackRetryOnFail(t *testing.T) {
 			}
 
 			require.NoError(t, item.Nack())
+			synctest.Wait()
 			require.True(t, released(item))
 			require.Empty(t, q)
 			require.Equal(t, uint64(2), stats.nackRequeuesTotal.Load())
@@ -477,6 +479,7 @@ func TestNackRetryOnFail(t *testing.T) {
 			require.False(t, released(item))
 			require.Same(t, item, <-q)
 			require.Equal(t, 250*time.Millisecond, time.Since(start))
+			synctest.Wait()
 			require.Equal(t, uint64(1), stats.nackRequeuesTotal.Load())
 			require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
 

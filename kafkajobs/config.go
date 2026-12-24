@@ -410,9 +410,10 @@ func (c *config) groupOpts() ([]kgo.Opt, error) {
 
 	opts = append(opts, kgo.ConsumerGroup(g.GroupID))
 
-	if g.BlockRebalanceOnPoll {
-		opts = append(opts, kgo.BlockRebalanceOnPoll())
-	}
+	// Always block rebalances until listen captures per-partition leases.
+	// GroupOptions.BlockRebalanceOnPoll controls whether AllowRebalance runs
+	// right after lease capture (false) or after record insertion finishes (true).
+	opts = append(opts, kgo.BlockRebalanceOnPoll())
 
 	if g.SessionTimeout < 0 {
 		return nil, errors.Str("session_timeout must be positive")

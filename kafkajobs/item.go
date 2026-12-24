@@ -37,12 +37,16 @@ type Item struct {
 	// private (used to commit messages)
 	stopped     *atomic.Uint64
 	cancelCtx   context.Context
+	leases      *partitionLeases
+	lease       *partitionLease
+	marker      commitMarker
 	commitsCh   chan *kgo.Record
 	pq          jobs.Queue
 	record      *kgo.Record
 	retryMax    int
 	retryDelay  time.Duration
 	nackRetries atomic.Int64
+	settled     atomic.Bool
 	stats       *consumerStats
 	log         *slog.Logger
 
@@ -128,7 +132,28 @@ func (i *Item) Context() ([]byte, error) {
 	return ctx, nil
 }
 
+type contextInserter interface {
+	InsertContext(context.Context, jobs.Job) error
+}
+
 func (i *Item) Ack() error {
+	if i.stopped != nil && i.stopped.Load() == 1 {
+		return errors.Str("failed to acknowledge the JOB, the pipeline is probably stopped")
+	}
+
+	if i.leases != nil && i.lease != nil {
+		if !i.leases.markCommit(i.lease, i.marker, i.record) {
+			if i.stopped != nil && i.stopped.Load() == 1 {
+				return errors.Str("failed to acknowledge the JOB, the pipeline is probably stopped")
+			}
+			i.release()
+			return errors.Str("failed to acknowledge the JOB, the partition was revoked")
+		}
+		i.settled.Store(true)
+		i.release()
+		return nil
+	}
+
 	// check if we have jobs in worker, but the consumer was already stopped
 	// TODO: should not be needed after logic update
 	if err := i.checkActive("acknowledge"); err != nil {
@@ -136,6 +161,7 @@ func (i *Item) Ack() error {
 	}
 	select {
 	case i.commitsCh <- i.record:
+		i.settled.Store(true)
 		i.release()
 		return nil
 	default:
@@ -147,7 +173,12 @@ func (i *Item) Ack() error {
 // requeues the record in memory up to retryMax times before dropping it.
 func (i *Item) Nack() error {
 	if i.retryMax <= 0 {
+		i.settled.Store(true)
 		i.release()
+		return nil
+	}
+
+	if i.settled.Load() {
 		return nil
 	}
 
@@ -158,8 +189,8 @@ func (i *Item) Nack() error {
 
 	attempt := i.nackRetries.Add(1)
 	if attempt <= int64(i.retryMax) {
-		if i.stats != nil {
-			i.stats.nackRequeuesTotal.Add(1)
+		if i.settled.Load() {
+			return nil
 		}
 		if i.log != nil {
 			i.log.Warn("requeuing failed kafka record after nack",
@@ -171,10 +202,13 @@ func (i *Item) Nack() error {
 				"max_retries", i.retryMax,
 				"delay", i.retryDelay)
 		}
-		i.scheduleRequeue(nil, i.retryDelay)
+		i.scheduleRequeue(nil, i.retryDelay, true)
 		return nil
 	}
 
+	if !i.settled.CompareAndSwap(false, true) {
+		return nil
+	}
 	if i.stats != nil {
 		i.stats.nackDroppedTotal.Add(1)
 	}
@@ -196,10 +230,11 @@ func (i *Item) NackWithOptions(requeue bool, delay int) error {
 	}
 
 	if requeue {
-		i.scheduleRequeue(nil, time.Duration(delay)*time.Second)
+		i.scheduleRequeue(nil, time.Duration(delay)*time.Second, false)
 		return nil
 	}
 
+	i.settled.Store(true)
 	i.release()
 
 	return nil
@@ -214,11 +249,11 @@ func (i *Item) Requeue(headers map[string][]string, delay int) error {
 		return err
 	}
 
-	i.scheduleRequeue(headers, time.Duration(delay)*time.Second)
+	i.scheduleRequeue(headers, time.Duration(delay)*time.Second, false)
 	return nil
 }
 
-func (i *Item) scheduleRequeue(headers map[string][]string, delay time.Duration) {
+func (i *Item) scheduleRequeue(headers map[string][]string, delay time.Duration, countNackRequeue bool) {
 	if len(headers) > 0 {
 		if i.headers == nil {
 			i.headers = make(map[string][]string, len(headers))
@@ -248,7 +283,17 @@ func (i *Item) scheduleRequeue(headers map[string][]string, delay time.Duration)
 			return
 		}
 
-		i.pq.Insert(i)
+		if inserter, ok := i.pq.(contextInserter); ok && i.cancelCtx != nil {
+			if err := inserter.InsertContext(i.cancelCtx, i); err != nil {
+				return
+			}
+		} else {
+			i.pq.Insert(i)
+		}
+
+		if countNackRequeue && i.stats != nil {
+			i.stats.nackRequeuesTotal.Add(1)
+		}
 	}()
 }
 
@@ -265,7 +310,7 @@ func (i *Item) checkActive(action string) error {
 }
 
 func (i *Item) stale() bool {
-	return (i.stopped != nil && i.stopped.Load() == 1) || (i.cancelCtx != nil && i.cancelCtx.Err() != nil)
+	return i.settled.Load() || (i.stopped != nil && i.stopped.Load() == 1) || (i.cancelCtx != nil && i.cancelCtx.Err() != nil)
 }
 
 // Respond is not used and presented to satisfy the Job interface

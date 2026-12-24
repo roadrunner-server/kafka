@@ -3,7 +3,13 @@ package kafkajobs
 import (
 	"context"
 	"sync"
+
+	"github.com/twmb/franz-go/pkg/kgo"
 )
+
+type commitMarker interface {
+	MarkCommitRecords(...*kgo.Record)
+}
 
 type partitionLease struct {
 	ctx    context.Context
@@ -59,16 +65,37 @@ func (l *partitionLeases) revoke(revoked map[string][]int32) {
 	}
 }
 
-func (l *partitionLeases) context(topic string, partition int32) (context.Context, bool) {
+func (l *partitionLeases) lease(topic string, partition int32) (*partitionLease, bool) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
 	lease, exists := l.leases[partitionKey{topic: topic, partition: partition}]
+	return lease, exists
+}
+
+func (l *partitionLeases) context(topic string, partition int32) (context.Context, bool) {
+	lease, exists := l.lease(topic, partition)
 	if !exists {
 		return nil, false
 	}
 
 	return lease.ctx, true
+}
+
+// markCommit checks lease validity and marks rec under RLock so revoke waits
+// for accepted marks before CommitMarkedOffsets runs, and rejects stale marks
+// after revocation.
+func (l *partitionLeases) markCommit(lease *partitionLease, marker commitMarker, rec *kgo.Record) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	if lease.ctx.Err() != nil {
+		return false
+	}
+	if marker != nil {
+		marker.MarkCommitRecords(rec)
+	}
+	return true
 }
 
 func (l *partitionLeases) closeAll() {

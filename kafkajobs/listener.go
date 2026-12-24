@@ -27,6 +27,7 @@ func (d *Driver) listen() error {
 
 	serial := d.cfg.ConsumerOpts != nil && d.cfg.ConsumerOpts.PipeliningStrategy == SerialPipelining
 	groupManaged := d.cfg.GroupOpts != nil
+	blockRebalanceOnPoll := groupManaged && d.cfg.GroupOpts.BlockRebalanceOnPoll
 	pollTimeout := d.pollInterval()
 
 	defer func() {
@@ -156,24 +157,18 @@ func (d *Driver) listen() error {
 			d.stats.recordPoll(fetches, groupManaged, time.Now())
 		}
 
-		if serial {
-			d.insertSerial(ctx, fetches)
-		} else {
-			fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-				partCtx, ok := d.partitionContext(ctx, p.Topic, p.Partition)
-				if !ok {
-					return
-				}
-				for _, r := range p.Records {
-					if partCtx.Err() != nil {
-						return
-					}
-					d.insert(d.newConsumerItem(partCtx, r))
-				}
-			})
+		batch := d.captureFetchBatch(ctx, fetches)
+		if groupManaged && !blockRebalanceOnPoll {
+			d.kafkaClient.AllowRebalance()
 		}
 
-		if groupManaged {
+		if serial {
+			d.insertSerial(ctx, batch)
+		} else {
+			d.insertFanOut(ctx, batch)
+		}
+
+		if groupManaged && blockRebalanceOnPoll {
 			d.kafkaClient.AllowRebalance()
 		}
 
@@ -181,6 +176,41 @@ func (d *Driver) listen() error {
 			d.stats.recordPollProgress(time.Now())
 		}
 	}
+}
+
+type fetchedPartition struct {
+	records   []*kgo.Record
+	lease     *partitionLease
+	cancelCtx context.Context
+}
+
+func (d *Driver) captureFetchBatch(listenerCtx context.Context, fetches kgo.Fetches) []fetchedPartition {
+	var batch []fetchedPartition
+	groupLeased := d.cfg != nil && d.cfg.GroupOpts != nil && d.leases != nil
+
+	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+		if len(p.Records) == 0 {
+			return
+		}
+		if groupLeased {
+			lease, ok := d.leases.lease(p.Topic, p.Partition)
+			if !ok {
+				return
+			}
+			batch = append(batch, fetchedPartition{
+				records:   p.Records,
+				lease:     lease,
+				cancelCtx: lease.ctx,
+			})
+			return
+		}
+		batch = append(batch, fetchedPartition{
+			records:   p.Records,
+			cancelCtx: listenerCtx,
+		})
+	})
+
+	return batch
 }
 
 // insert hands the record to the pipeline priority queue inside a listener span.
@@ -194,62 +224,75 @@ func (d *Driver) insert(item *Item) {
 		d.prop.Inject(ctx, headerCarrier(item.headers))
 	}
 
-	d.pq.Insert(item)
+	if inserter, ok := d.pq.(contextInserter); ok && item.cancelCtx != nil {
+		if err := inserter.InsertContext(item.cancelCtx, item); err != nil {
+			span.End()
+			return
+		}
+	} else {
+		d.pq.Insert(item)
+	}
 
 	span.End()
 }
 
+func (d *Driver) insertFanOut(ctx context.Context, batch []fetchedPartition) {
+	for _, p := range batch {
+		for _, r := range p.records {
+			if p.cancelCtx.Err() != nil || ctx.Err() != nil {
+				return
+			}
+			d.insert(d.newConsumerItem(p.cancelCtx, p.lease, r))
+		}
+	}
+}
+
 // insertSerial keeps one record per partition in the pipeline: the next record
 // of a partition enters the queue after the worker reply to the previous one.
-// It returns after every partition of the fetch is drained or ctx is canceled.
-func (d *Driver) insertSerial(ctx context.Context, fetches kgo.Fetches) {
+// It returns after every partition of the batch is drained or ctx is canceled.
+func (d *Driver) insertSerial(ctx context.Context, batch []fetchedPartition) {
 	var wg sync.WaitGroup
 
-	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-		if len(p.Records) == 0 {
-			return
-		}
-		partCtx, ok := d.partitionContext(ctx, p.Topic, p.Partition)
-		if !ok {
-			return
+	for _, p := range batch {
+		if len(p.records) == 0 || p.cancelCtx.Err() != nil {
+			continue
 		}
 		wg.Go(func() {
-			for _, r := range p.Records {
-				if partCtx.Err() != nil {
+			for _, r := range p.records {
+				if p.cancelCtx.Err() != nil {
 					return
 				}
-				item := d.newConsumerItem(partCtx, r)
+				item := d.newConsumerItem(p.cancelCtx, p.lease, r)
 				item.done = make(chan struct{})
 
 				d.insert(item)
 
 				select {
 				case <-item.done:
-				case <-partCtx.Done():
+				case <-p.cancelCtx.Done():
 					return
 				case <-ctx.Done():
 					return
 				}
 			}
 		})
-	})
+	}
 
 	wg.Wait()
 }
 
-func (d *Driver) partitionContext(listenerCtx context.Context, topic string, partition int32) (context.Context, bool) {
-	if d.cfg != nil && d.cfg.GroupOpts != nil && d.leases != nil {
-		return d.leases.context(topic, partition)
-	}
-
-	return listenerCtx, true
-}
-
-func (d *Driver) newConsumerItem(cancelCtx context.Context, r *kgo.Record) *Item {
+func (d *Driver) newConsumerItem(cancelCtx context.Context, lease *partitionLease, r *kgo.Record) *Item {
 	item := fromConsumer(r, d.pq, d.recordsCh, &d.stopped)
 	item.cancelCtx = cancelCtx
 	item.stats = d.stats
 	item.log = d.log
+	if lease != nil {
+		item.leases = d.leases
+		item.lease = lease
+		if d.kafkaClient != nil {
+			item.marker = d.kafkaClient
+		}
+	}
 	if d.cfg != nil && d.cfg.ConsumerOpts != nil && d.cfg.ConsumerOpts.RetryOnFail != nil {
 		item.retryMax = d.cfg.ConsumerOpts.RetryOnFail.MaxRetries
 		item.retryDelay = d.cfg.ConsumerOpts.RetryOnFail.Delay

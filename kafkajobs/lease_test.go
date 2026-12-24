@@ -113,7 +113,8 @@ func TestInsertSerialStopsOnPartitionRevoke(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			d.insertSerial(t.Context(), fetches)
+			batch := d.captureFetchBatch(t.Context(), fetches)
+			d.insertSerial(t.Context(), batch)
 		}()
 
 		var rec0 jobs.Job
