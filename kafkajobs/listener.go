@@ -206,6 +206,9 @@ func (d *Driver) insertSerial(ctx context.Context, fetches kgo.Fetches) {
 	var wg sync.WaitGroup
 
 	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+		if len(p.Records) == 0 {
+			return
+		}
 		partCtx, ok := d.partitionContext(ctx, p.Topic, p.Partition)
 		if !ok {
 			return

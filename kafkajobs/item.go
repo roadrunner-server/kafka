@@ -131,10 +131,7 @@ func (i *Item) Context() ([]byte, error) {
 func (i *Item) Ack() error {
 	// check if we have jobs in worker, but the consumer was already stopped
 	// TODO: should not be needed after logic update
-	if err := i.stateErr("acknowledge"); err != nil {
-		if i.stopped == nil || i.stopped.Load() != 1 {
-			i.release()
-		}
+	if err := i.checkActive("acknowledge"); err != nil {
 		return err
 	}
 	select {
@@ -154,7 +151,7 @@ func (i *Item) Nack() error {
 		return nil
 	}
 
-	if err := i.stateErr("negatively acknowledge"); err != nil {
+	if err := i.checkActive("negatively acknowledge"); err != nil {
 		i.release()
 		return err
 	}
@@ -174,7 +171,8 @@ func (i *Item) Nack() error {
 				"max_retries", i.retryMax,
 				"delay", i.retryDelay)
 		}
-		return i.requeueAfter(nil, i.retryDelay)
+		i.scheduleRequeue(nil, i.retryDelay)
+		return nil
 	}
 
 	if i.stats != nil {
@@ -193,15 +191,13 @@ func (i *Item) Nack() error {
 }
 
 func (i *Item) NackWithOptions(requeue bool, delay int) error {
-	if err := i.stateErr("NackWithOptions"); err != nil {
-		if i.stopped == nil || i.stopped.Load() != 1 {
-			i.release()
-		}
+	if err := i.checkActive("NackWithOptions"); err != nil {
 		return err
 	}
 
 	if requeue {
-		return i.Requeue(nil, delay)
+		i.scheduleRequeue(nil, time.Duration(delay)*time.Second)
+		return nil
 	}
 
 	i.release()
@@ -214,20 +210,19 @@ func (i *Item) NackWithOptions(requeue bool, delay int) error {
 // every consumer group of that topic. The serial gate stays closed, so the
 // retry is the next record of its partition.
 func (i *Item) Requeue(headers map[string][]string, delay int) error {
-	return i.requeueAfter(headers, time.Duration(delay)*time.Second)
-}
-
-func (i *Item) requeueAfter(headers map[string][]string, delay time.Duration) error {
-	// check if we have jobs in worker, but the consumer was already stopped
-	// TODO: should not be needed after logic update
-	if err := i.stateErr("requeue"); err != nil {
-		if i.stopped == nil || i.stopped.Load() != 1 {
-			i.release()
-		}
+	if err := i.checkActive("requeue"); err != nil {
 		return err
 	}
 
+	i.scheduleRequeue(headers, time.Duration(delay)*time.Second)
+	return nil
+}
+
+func (i *Item) scheduleRequeue(headers map[string][]string, delay time.Duration) {
 	if len(headers) > 0 {
+		if i.headers == nil {
+			i.headers = make(map[string][]string, len(headers))
+		}
 		maps.Copy(i.headers, headers)
 	}
 
@@ -255,15 +250,14 @@ func (i *Item) requeueAfter(headers map[string][]string, delay time.Duration) er
 
 		i.pq.Insert(i)
 	}()
-
-	return nil
 }
 
-func (i *Item) stateErr(action string) error {
+func (i *Item) checkActive(action string) error {
 	if i.stopped != nil && i.stopped.Load() == 1 {
 		return errors.Errorf("failed to %s the JOB, the pipeline is probably stopped", action)
 	}
 	if i.cancelCtx != nil && i.cancelCtx.Err() != nil {
+		i.release()
 		return errors.Errorf("failed to %s the JOB, the partition was revoked", action)
 	}
 

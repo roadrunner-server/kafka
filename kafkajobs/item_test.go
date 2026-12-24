@@ -521,3 +521,13 @@ func TestNackRetryOnFail(t *testing.T) {
 		require.Equal(t, uint64(0), stats.nackDroppedTotal.Load())
 	})
 }
+
+func TestRequeueWithNilHeaders(t *testing.T) {
+	q := make(queue, 1)
+	item := newItem(nil, q)
+	item.headers = nil
+
+	require.NoError(t, item.Requeue(map[string][]string{"k": {"v"}}, 0))
+	require.Same(t, item, <-q)
+	require.Equal(t, map[string][]string{"k": {"v"}}, item.headers)
+}

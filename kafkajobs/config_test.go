@@ -3,6 +3,7 @@ package kafkajobs
 import (
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -316,13 +317,9 @@ func TestRetryOnFailConfig(t *testing.T) {
 				require.Empty(t, msgs)
 			}
 			if tc.wantWarn != "" {
-				found := false
-				for _, msg := range msgs {
-					if strings.Contains(msg, tc.wantWarn) {
-						found = true
-						break
-					}
-				}
+				found := slices.ContainsFunc(msgs, func(msg string) bool {
+					return strings.Contains(msg, tc.wantWarn)
+				})
 				require.Truef(t, found, "expected warning containing %q, got %v", tc.wantWarn, msgs)
 			}
 		})
