@@ -1,5 +1,23 @@
 # Changelog
 
+## [6.3.0](https://github.com/roadrunner-server/kafka/compare/v6.2.2...v6.3.0) (2026-12-24)
+
+
+### Features
+
+* **kafka:** add bounded retry_on_fail and partition-revocation lease guard ([f9853ec](https://github.com/roadrunner-server/kafka/commit/f9853ecb130b5f36a0372b25e7647d22f6c87a2c))
+* **kafka:** add bounded retry_on_fail and partition-revocation lease guard ([f9853ec](https://github.com/roadrunner-server/kafka/commit/f9853ecb130b5f36a0372b25e7647d22f6c87a2c))
+* **kafka:** add retry_on_fail consumer configuration and schema ([3d5c608](https://github.com/roadrunner-server/kafka/commit/3d5c6083c6d3eae837a62240a85c8e97e2f7f3ca))
+* **kafka:** cancel item retries and commits on partition revocation ([7092f6f](https://github.com/roadrunner-server/kafka/commit/7092f6f7dae5dc7aaff98c26ddf11cba2ad5caee))
+* **kafka:** expose nack requeue and drop Prometheus metrics ([be7e527](https://github.com/roadrunner-server/kafka/commit/be7e5275000f3c15c5ccc9bc9842d5d3d0f4a0c8))
+* **kafka:** retry failed records on Nack up to configured limit ([8e86de0](https://github.com/roadrunner-server/kafka/commit/8e86de0e0d7257c6af71af21f37d59407e0c02b2))
+
+
+### Bug Fixes
+
+* **kafka:** close lease-binding, commit, settlement, and blocked-insert races ([84967de](https://github.com/roadrunner-server/kafka/commit/84967de0c16b518bf3f3562d51362a0db4bebe5b))
+* **kafka:** preserve active FanOut partitions, guard settled Ack, and simplify commit path ([0042eb7](https://github.com/roadrunner-server/kafka/commit/0042eb7373bfcf8cc22e81a9d7a97926dacf7a92))
+
 ## 6.2.2 (2026-12-23)
 
 ### 🎯 Core
