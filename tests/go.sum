@@ -110,12 +110,12 @@ github.com/roadrunner-server/api-plugins/v6 v6.0.0 h1:a8s4271vIeN+p7jXi+zsXjjjBP
 github.com/roadrunner-server/api-plugins/v6 v6.0.0/go.mod h1:2v4yUK5Kvbvq8C3IkDoBkuamq9h+7i/JLjyf7k1j5JM=
 github.com/roadrunner-server/config/v6 v6.0.2 h1:KUk9xscq+cEgNoRjT1Hadiv00G2ZAdoU2phONPSaCTk=
 github.com/roadrunner-server/config/v6 v6.0.2/go.mod h1:9H74Qxy/ivEYupKgLVOeFUFiMQL1fLXCEbecJapjDl8=
-github.com/roadrunner-server/endure/v2 v2.7.2 h1:3mcYntLfTQqR+HIr5aVZz5giM7lVr+5obYFOxZMddK0=
-github.com/roadrunner-server/endure/v2 v2.7.2/go.mod h1:SUaZ6oGvNMicVjMsMlYicPUJ9cQJ/QW0KBPObs1pOKs=
+github.com/roadrunner-server/endure/v2 v2.7.3 h1:yBvPPPSWLfmntPbUs6yJPKdnJgpp/Ci3gM++w4WyxUQ=
+github.com/roadrunner-server/endure/v2 v2.7.3/go.mod h1:PqMV5rgTK2qDrJk4i7f9AyDJPy5GLqJAGmQM50rcUUA=
 github.com/roadrunner-server/errors v1.6.0 h1:0GJfuvv/gYnUckPyNHwDMsu+mGJKnI2yGav6tsSJABQ=
 github.com/roadrunner-server/errors v1.6.0/go.mod h1:1CrgdvGsD/Av1URt0xu1lbJ2J/CAngU+X0+JoK1O7l8=
-github.com/roadrunner-server/events v1.1.0 h1:kt0thyfOsSFHd5mS4tXYTOftrhDdYTN6elxXRE1T5nQ=
-github.com/roadrunner-server/events v1.1.0/go.mod h1:gOdMYUPB0rozjaTeppbwnTw5XOQWAiMHsvRTj7CIGzI=
+github.com/roadrunner-server/events v1.1.1 h1:x5Q0LGoLYoPAzC6jo7AQxieehVYj17h1alpvpsu/45M=
+github.com/roadrunner-server/events v1.1.1/go.mod h1:TsWx7AMXO7E0hGznkP0ylJtOQVOHPTaY9Z5NJ0fm+kM=
 github.com/roadrunner-server/goridge/v4 v4.0.2 h1:oglD9obOixdW0uAXxjt7PZIpcz2JEFwNlD9CUyhyW8o=
 github.com/roadrunner-server/goridge/v4 v4.0.2/go.mod h1:3SZ4+hORu31t5jmFnSMeRlWsyDA1EJwLBgdJ9+dPYRs=
 github.com/roadrunner-server/informer/v6 v6.0.1 h1:LdbKfXh2EDCtblvJkFbApDbtmvw2Xhfo17gBDgxzMUQ=
