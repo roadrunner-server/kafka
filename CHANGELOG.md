@@ -1,22 +1,12 @@
 # Changelog
 
-## [6.3.0](https://github.com/roadrunner-server/kafka/compare/v6.2.2...v6.3.0) (2026-12-29)
+## 6.3.0 (2026-12-29)
 
+### 🎯 Core
 
-### Features
-
-* **kafka:** add bounded retry_on_fail and partition-revocation lease guard ([f9853ec](https://github.com/roadrunner-server/kafka/commit/f9853ecb130b5f36a0372b25e7647d22f6c87a2c))
-* **kafka:** add bounded retry_on_fail and partition-revocation lease guard ([f9853ec](https://github.com/roadrunner-server/kafka/commit/f9853ecb130b5f36a0372b25e7647d22f6c87a2c))
-* **kafka:** add retry_on_fail consumer configuration and schema ([3d5c608](https://github.com/roadrunner-server/kafka/commit/3d5c6083c6d3eae837a62240a85c8e97e2f7f3ca))
-* **kafka:** cancel item retries and commits on partition revocation ([7092f6f](https://github.com/roadrunner-server/kafka/commit/7092f6f7dae5dc7aaff98c26ddf11cba2ad5caee))
-* **kafka:** expose nack requeue and drop Prometheus metrics ([be7e527](https://github.com/roadrunner-server/kafka/commit/be7e5275000f3c15c5ccc9bc9842d5d3d0f4a0c8))
-* **kafka:** retry failed records on Nack up to configured limit ([8e86de0](https://github.com/roadrunner-server/kafka/commit/8e86de0e0d7257c6af71af21f37d59407e0c02b2))
-
-
-### Bug Fixes
-
-* **kafka:** close lease-binding, commit, settlement, and blocked-insert races ([84967de](https://github.com/roadrunner-server/kafka/commit/84967de0c16b518bf3f3562d51362a0db4bebe5b))
-* **kafka:** preserve active FanOut partitions, guard settled Ack, and simplify commit path ([0042eb7](https://github.com/roadrunner-server/kafka/commit/0042eb7373bfcf8cc22e81a9d7a97926dacf7a92))
+- ✨ **Bounded retry on failure and revocation lease guards**: Add `consumer_options.retry_on_fail` (`max_retries`, `delay`) for bounded in-memory retries of protocol-level `Nack` failures, cancel pending retries and commits on partition revocation, and export `rr_kafka_consumer_nack_requeues_total` and `rr_kafka_consumer_nack_dropped_total` Prometheus metrics. See [PR #678](https://github.com/roadrunner-server/kafka/pull/678) and [roadrunner#2504](https://github.com/roadrunner-server/roadrunner/issues/2504).
+- 🐛 **Lease, commit, settlement, and `FanOut` race fixes**: Close lease-binding, commit, settlement, and blocked-insert races, preserve active `FanOut` partitions, guard settled `Ack` calls, and simplify the commit path. See [PR #678](https://github.com/roadrunner-server/kafka/pull/678).
+- 📦 **Dependencies**: Update `github.com/roadrunner-server/events` to `v1.1.1`, `github.com/roadrunner-server/endure/v2` to `v2.7.3`, `github.com/aws/aws-sdk-go-v2/config` to `v1.34.4`, and refresh Go module dependencies.
 
 ## 6.2.2 (2026-12-23)
 
