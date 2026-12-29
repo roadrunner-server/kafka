@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.3.0 (2026-12-29)
+
+### 🎯 Core
+
+- ✨ **Bounded retry on failure and revocation lease guards**: Add `consumer_options.retry_on_fail` (`max_retries`, `delay`) for bounded in-memory retries of protocol-level `Nack` failures, cancel pending retries and commits on partition revocation, and export `rr_kafka_consumer_nack_requeues_total` and `rr_kafka_consumer_nack_dropped_total` Prometheus metrics. See [PR #678](https://github.com/roadrunner-server/kafka/pull/678) and [roadrunner#2504](https://github.com/roadrunner-server/roadrunner/issues/2504).
+- 🐛 **Lease, commit, settlement, and `FanOut` race fixes**: Close lease-binding, commit, settlement, and blocked-insert races, preserve active `FanOut` partitions, guard settled `Ack` calls, and simplify the commit path. See [PR #678](https://github.com/roadrunner-server/kafka/pull/678).
+- 📦 **Dependencies**: Update `github.com/roadrunner-server/events` to `v1.1.1`, `github.com/roadrunner-server/endure/v2` to `v2.7.3`, `github.com/aws/aws-sdk-go-v2/config` to `v1.34.4`, and refresh Go module dependencies.
+
 ## 6.2.2 (2026-12-23)
 
 ### 🎯 Core
